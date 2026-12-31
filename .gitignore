@@ -1,0 +1,40 @@
+# Built application files
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# Gradle & build outputs
+.gradle/
+.kotlin/
+build/
+app/build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# Local configuration (contains machine-specific SDK path)
+local.properties
+
+# IDE files
+*.iml
+.idea/
+.vscode/
+
+# Signing & keystores
+*.jks
+*.keystore
+
+# Native / NDK
+.externalNativeBuild/
+.cxx/
+captures/
+
+# JVM crash & replay logs
+hs_err_pid*.log
+replay_pid*.log
+app/hs_err_pid*.log
+app/replay_pid*.log
+
+# OS metadata
+.DS_Store
+Thumbs.db

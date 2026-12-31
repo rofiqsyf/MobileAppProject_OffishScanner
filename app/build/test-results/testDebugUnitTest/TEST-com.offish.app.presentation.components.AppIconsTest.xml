@@ -1,7 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<testsuite name="com.offish.app.presentation.components.AppIconsTest" tests="1" skipped="0" failures="0" errors="0" timestamp="2026-12-31T00:09:49.389Z" hostname="ROFIQ" time="0.148">
-  <properties/>
-  <testcase name="testAllAppIconsHaveProportional24DpViewportAndNonEmptyVectorPaths" classname="com.offish.app.presentation.components.AppIconsTest" time="0.148"/>
-  <system-out><![CDATA[]]></system-out>
-  <system-err><![CDATA[]]></system-err>
-</testsuite>
