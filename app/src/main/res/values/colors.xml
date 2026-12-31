@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- User Palette Swatch -->
+    <!-- Navy: #2F4156 -->
+    <!-- Teal: #567C8D -->
+    <!-- Beige: #F5EFEB -->
+    <!-- Sky Blue: #C8D9E6 -->
+    <!-- White: #FFFFFF -->
+    <color name="palette_navy">#2F4156</color>
+    <color name="palette_teal">#567C8D</color>
+    <color name="palette_beige">#F5EFEB</color>
+    <color name="palette_sky_blue">#C8D9E6</color>
+    <color name="palette_white">#FFFFFF</color>
+
+    <color name="primary">#2F4156</color>
+    <color name="on_primary">#FFFFFF</color>
+    <color name="primary_container">#C8D9E6</color>
+    <color name="on_primary_container">#2F4156</color>
+
+    <color name="secondary">#567C8D</color>
+    <color name="on_secondary">#FFFFFF</color>
+    <color name="secondary_container">#F5EFEB</color>
+    <color name="on_secondary_container">#2F4156</color>
+
+    <color name="background_light">#F5EFEB</color>
+    <color name="surface_light">#FFFFFF</color>
+    <color name="on_surface_light">#2F4156</color>
+
+    <color name="background_dark">#1E2B3A</color>
+    <color name="surface_dark">#2F4156</color>
+    <color name="on_surface_dark">#FFFFFF</color>
+</resources>

@@ -1,0 +1,86 @@
+<resources>
+    <string name="app_name">Offish Scanner</string>
+    <string name="tagline">Aplikasi Android Scan &amp; PDF Toolkit</string>
+
+    <!-- Navigation & Tabs -->
+    <string name="nav_home">Beranda</string>
+    <string name="nav_scan">Pindai</string>
+    <string name="nav_library">Dokumen</string>
+    <string name="nav_tools">Alat</string>
+    <string name="nav_settings">Pengaturan</string>
+
+    <!-- Home Actions -->
+    <string name="btn_start_scan">Mulai Scan</string>
+    <string name="btn_scan_hint">Pindai dokumen, nota, atau KTP</string>
+    <string name="section_tools">Alat Cepat PDF</string>
+    <string name="section_recent">Dokumen Terbaru</string>
+    <string name="empty_recent">Belum ada dokumen. Tekan tombol Scan untuk mulai memindai dokumen pertama Anda!</string>
+
+    <!-- Tool Names -->
+    <string name="tool_word_to_pdf">Word ke PDF</string>
+    <string name="tool_pdf_to_word">PDF ke Word</string>
+    <string name="tool_merge">Gabung PDF</string>
+    <string name="tool_split">Pisah PDF</string>
+    <string name="tool_compress">Kompres PDF</string>
+    <string name="tool_organize">Atur Halaman</string>
+    <string name="tool_image_to_pdf">Gambar ke PDF</string>
+    <string name="tool_signature">Tanda Tangan</string>
+    <string name="tool_watermark">Watermark &amp; Nomor</string>
+    <string name="tool_protect">Kunci Password</string>
+    <string name="tool_id_card">Mode KTP / ID</string>
+
+    <!-- Scanner -->
+    <string name="mode_document">Dokumen</string>
+    <string name="mode_batch">Batch</string>
+    <string name="mode_id_card">KTP / ID</string>
+    <string name="mode_whiteboard">Whiteboard</string>
+    <string name="mode_book">Buku</string>
+    <string name="msg_hold_steady">Tahan perangkat tetap stabil</string>
+    <string name="msg_detecting_edges">Mendeteksi sudut kertas…</string>
+    <string name="msg_too_dark">Pencahayaan kurang, nyalakan flash</string>
+    <string name="gallery_import">Impor Galeri</string>
+
+    <!-- Filters -->
+    <string name="filter_original">Original</string>
+    <string name="filter_auto_enhance">Auto Enhance</string>
+    <string name="filter_clear_text">Teks Jelas (B&amp;W)</string>
+    <string name="filter_grayscale">Grayscale</string>
+    <string name="filter_magic_color">Magic Color</string>
+    <string name="filter_whiteboard">Whiteboard</string>
+    <string name="filter_handwriting">Tulisan Tangan</string>
+    <string name="filter_sharpen">Sharpen Text</string>
+
+    <!-- Page Editor -->
+    <string name="btn_crop">Sesuaikan Tepi</string>
+    <string name="btn_filters">Filter</string>
+    <string name="btn_adjust">Setelan</string>
+    <string name="btn_rotate">Putar</string>
+    <string name="btn_delete">Hapus</string>
+    <string name="btn_reorder">Urutkan</string>
+    <string name="btn_add_page">Tambah</string>
+    <string name="btn_export">Simpan &amp; Ekspor</string>
+    <string name="compare_hint">Tekan-tahan untuk melihat versi asli</string>
+    <string name="apply_to_all">Terapkan ke Semua Halaman</string>
+    <string name="save_custom_preset">Simpan Sebagai Preset</string>
+
+    <!-- Export & Share -->
+    <string name="export_title">Ekspor Dokumen</string>
+    <string name="file_name">Nama File</string>
+    <string name="page_size">Ukuran Kertas</string>
+    <string name="quality">Kualitas PDF</string>
+    <string name="quality_small">Kecil (Hemat Ruang)</string>
+    <string name="quality_medium">Sedang (Standar)</string>
+    <string name="quality_high">Tinggi (Cetak)</string>
+    <string name="searchable_pdf">Searchable PDF (OCR Teks)</string>
+    <string name="export_pdf">Simpan PDF</string>
+    <string name="export_images">Simpan Gambar</string>
+    <string name="export_txt">Ekstrak Teks (.txt)</string>
+    <string name="share">Bagikan</string>
+
+    <!-- General -->
+    <string name="cancel">Batal</string>
+    <string name="save">Simpan</string>
+    <string name="done">Selesai</string>
+    <string name="processing">Memproses…</string>
+    <string name="success">Berhasil!</string>
+</resources>

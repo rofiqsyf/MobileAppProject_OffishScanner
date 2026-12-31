@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.offish.app.engine.word.WordToPdfConverterTest" tests="8" skipped="0" failures="0" errors="0" timestamp="2026-12-31T00:09:49.344Z" hostname="ROFIQ" time="0.04">
+  <properties/>
+  <testcase name="testDocxFontResolverMapsMsOfficeFamiliesAndAutoFitWeightsColumns" classname="com.offish.app.engine.word.WordToPdfConverterTest" time="0.007"/>
+  <testcase name="testParseDocxXmlPreservesSymbolsMathBreaksAndHeadingInheritance" classname="com.offish.app.engine.word.WordToPdfConverterTest" time="0.008"/>
+  <testcase name="testParseNumberingTracksMultiLevelAndCustomBullets" classname="com.offish.app.engine.word.WordToPdfConverterTest" time="0.005"/>
+  <testcase name="testSymbolMapperResolvesWingdingsSymbolAndPua" classname="com.offish.app.engine.word.WordToPdfConverterTest" time="0.0"/>
+  <testcase name="testTableStyleConditionalPrDoesNotCorruptBaseTableBorders" classname="com.offish.app.engine.word.WordToPdfConverterTest" time="0.004"/>
+  <testcase name="testBundledOfflineDocxEngineAndMetricCompatibleFontAssetsExist" classname="com.offish.app.engine.word.WordToPdfConverterTest" time="0.002"/>
+  <testcase name="testAlternateContentSkipsFallbackToPreventDuplicateContent" classname="com.offish.app.engine.word.WordToPdfConverterTest" time="0.004"/>
+  <testcase name="testTableGridResolvesMergedColumnsRowsAndExplicitBorders" classname="com.offish.app.engine.word.WordToPdfConverterTest" time="0.007"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

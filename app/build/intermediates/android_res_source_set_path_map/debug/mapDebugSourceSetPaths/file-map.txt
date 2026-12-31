@@ -1,0 +1,8 @@
+com.offish.app-pngs-0 D:\Ngoding\offish\app\build\generated\res\pngs\debug
+com.offish.app-updated_navigation_xml-1 D:\Ngoding\offish\app\build\generated\updated_navigation_xml\debug
+com.offish.app-packageDebugResources-2 D:\Ngoding\offish\app\build\intermediates\incremental\debug\packageDebugResources\merged.dir
+com.offish.app-packageDebugResources-3 D:\Ngoding\offish\app\build\intermediates\incremental\debug\packageDebugResources\stripped.dir
+com.offish.app-debug-4 D:\Ngoding\offish\app\build\intermediates\merged_res\debug\mergeDebugResources
+com.offish.app-debug-5 D:\Ngoding\offish\app\src\debug\res
+com.offish.app-main-6 D:\Ngoding\offish\app\src\main\res
+gradleHome-0 C:\Users\Hp\.gradle

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.offish.app.engine.word.PdfToWordConverterTest" tests="4" skipped="0" failures="0" errors="0" timestamp="2026-12-31T00:09:48.633Z" hostname="ROFIQ" time="0.376">
+  <properties/>
+  <testcase name="testTabulaLatticeMergedCellsVectorUnderlineColorAndStrictEcma376Ordering" classname="com.offish.app.engine.word.PdfToWordConverterTest" time="0.206"/>
+  <testcase name="testPdfToWordGeneratesValidDocxArchiveAndRoundTrips" classname="com.offish.app.engine.word.PdfToWordConverterTest" time="0.141"/>
+  <testcase name="testPdfTextExtractorReadsUncompressedAndFlateStreamsWithToUnicode" classname="com.offish.app.engine.word.PdfToWordConverterTest" time="0.004"/>
+  <testcase name="testVectorTableGridAndSameRowColumnsReconstructProportionalDocxTable" classname="com.offish.app.engine.word.PdfToWordConverterTest" time="0.008"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.offish.app.engine.pdf.PdfToolkitTest" tests="9" skipped="0" failures="0" errors="0" timestamp="2026-12-31T00:09:49.063Z" hostname="ROFIQ" time="0.275">
+  <properties/>
+  <testcase name="testParsePageRangeRejectsNegativeZeroAndMultiDashTokens" classname="com.offish.app.engine.pdf.PdfToolkitTest" time="0.003"/>
+  <testcase name="testLosslessVectorMergeSplitAndWatermarkPreserveSelectableText" classname="com.offish.app.engine.pdf.PdfToolkitTest" time="0.258"/>
+  <testcase name="testPdfQualityHighPreserves300DpiResolution" classname="com.offish.app.engine.pdf.PdfToolkitTest" time="0.002"/>
+  <testcase name="testParsePageRangePreservesUserOrderAndRejectsGarbage" classname="com.offish.app.engine.pdf.PdfToolkitTest" time="0.001"/>
+  <testcase name="testParsePageRangeZeroPagesSafe" classname="com.offish.app.engine.pdf.PdfToolkitTest" time="0.0"/>
+  <testcase name="testParsePageRangeOutOfBoundsClamping" classname="com.offish.app.engine.pdf.PdfToolkitTest" time="0.001"/>
+  <testcase name="testParsePageRangeSpecific" classname="com.offish.app.engine.pdf.PdfToolkitTest" time="0.0"/>
+  <testcase name="testDirectPdfWriterEmbedsJpegAndSearchableOcrTextRoundTrip" classname="com.offish.app.engine.pdf.PdfToolkitTest" time="0.01"/>
+  <testcase name="testParsePageRangeAll" classname="com.offish.app.engine.pdf.PdfToolkitTest" time="0.0"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>
