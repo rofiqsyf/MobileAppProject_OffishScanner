@@ -120,18 +120,48 @@ fun CropScreen(
     LaunchedEffect(page.originalImagePath) {
         loadFailed = false
         val loaded = withContext(Dispatchers.IO) {
-            var bmp = BitmapUtils.decodeSampledBitmap(page.originalImagePath, 2048) ?: return@withContext null
-            if (page.rotationDegrees % 360 != 0) {
-                val matrix = Matrix().apply { postRotate((page.rotationDegrees % 360).toFloat()) }
-                val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
-                if (rotated !== bmp) {
-                    bmp.recycle()
+            try {
+                var bmp = BitmapUtils.decodeSampledBitmap(page.originalImagePath, 2048) ?: return@withContext null
+                val rotNorm = ((page.rotationDegrees % 360) + 360) % 360
+                val origW = bmp.width.toFloat()
+                val origH = bmp.height.toFloat()
+                val unrotatedQuad = page.cropQuad?.scaledTo(bmp.width, bmp.height)
+
+                if (rotNorm != 0) {
+                    val matrix = Matrix().apply { postRotate(rotNorm.toFloat()) }
+                    val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+                    if (rotated !== bmp && !bmp.isRecycled) bmp.recycle()
                     bmp = rotated
                 }
+
+                // Keep cropQuad aligned with the rotated preview bitmap
+                val initialQuad = if (unrotatedQuad != null && rotNorm != 0) {
+                    var q: Quadrilateral = unrotatedQuad
+                    var cw = origW
+                    var ch = origH
+                    for (step in 0 until (rotNorm / 90)) {
+                        val nw = ch
+                        val nh = cw
+                        q = Quadrilateral(
+                            topLeft = PointF(ch - q.bottomLeft.y, q.bottomLeft.x),
+                            topRight = PointF(ch - q.topLeft.y, q.topLeft.x),
+                            bottomRight = PointF(ch - q.topRight.y, q.topRight.x),
+                            bottomLeft = PointF(ch - q.bottomRight.y, q.bottomRight.x),
+                            referenceWidth = nw.toInt().coerceAtLeast(1),
+                            referenceHeight = nh.toInt().coerceAtLeast(1)
+                        )
+                        cw = nw
+                        ch = nh
+                    }
+                    q
+                } else {
+                    unrotatedQuad ?: EdgeDetector.detectDocumentCorners(bmp)
+                }
+                bmp to initialQuad
+            } catch (e: Throwable) {
+                e.printStackTrace()
+                null
             }
-            val initialQuad = page.cropQuad?.scaledTo(bmp.width, bmp.height)
-                ?: EdgeDetector.detectDocumentCorners(bmp)
-            bmp to initialQuad
         }
         if (loaded != null) {
             sourceBitmap = loaded.first
@@ -143,7 +173,7 @@ fun CropScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            sourceBitmap?.let { if (!it.isRecycled) it.recycle() }
+            // Detach reference only; avoid manual recycle() while Compose RenderThread may still draw the last frame
             sourceBitmap = null
         }
     }
@@ -181,15 +211,13 @@ fun CropScreen(
                 }
 
                 withContext(Dispatchers.Main) {
+                    // Do not manually recycle() Compose-bound bitmap while RenderThread may draw the last frame
                     sourceBitmap = rotated
                     quad = newQuad
                     rotationAngle = (rotationAngle + degrees + 360) % 360
                     isProcessing = false
-                    if (current !== rotated && !current.isRecycled) {
-                        current.recycle()
-                    }
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 e.printStackTrace()
                 withContext(Dispatchers.Main) { isProcessing = false }
             }

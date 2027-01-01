@@ -9,6 +9,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -17,9 +18,11 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.navigation.compose.rememberNavController
+import com.offish.app.presentation.components.OffishSplashOverlay
 import com.offish.app.presentation.navigation.NavGraph
 import com.offish.app.presentation.theme.OffishTheme
 
@@ -79,19 +82,28 @@ class MainActivity : ComponentActivity() {
                 ) {
                     val navController = rememberNavController()
                     val scope = rememberCoroutineScope()
+                    var showSplash by rememberSaveable { mutableStateOf(true) }
 
-                    NavGraph(
-                        navController = navController,
-                        documentRepository = app.documentRepository,
-                        presetRepository = app.presetRepository,
-                        preferencesRepository = app.preferencesRepository,
-                        scope = scope,
-                        incomingPayload = incomingPayload,
-                        onIncomingPayloadConsumed = {
-                            incomingPayload = null
-                            intent?.action = null
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        NavGraph(
+                            navController = navController,
+                            documentRepository = app.documentRepository,
+                            presetRepository = app.presetRepository,
+                            preferencesRepository = app.preferencesRepository,
+                            scope = scope,
+                            incomingPayload = incomingPayload,
+                            onIncomingPayloadConsumed = {
+                                incomingPayload = null
+                                intent?.action = null
+                            }
+                        )
+
+                        if (showSplash) {
+                            OffishSplashOverlay(
+                                onFinished = { showSplash = false }
+                            )
                         }
-                    )
+                    }
                 }
             }
         }

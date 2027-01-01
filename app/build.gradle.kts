@@ -77,6 +77,9 @@ dependencies {
     // Lossless Vector PDF Engine (PDFBox-Android)
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
 
+    // On-Device AI Document Layout (PP-DocLayout-S) & Table Structure (SLANet_plus)
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
+
     // Testing
     testImplementation(libs.junit)
     testImplementation("org.json:json:20231013")

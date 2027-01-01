@@ -14,7 +14,10 @@ data class AppPreferences(
     val defaultFilter: FilterType = FilterType.AUTO_ENHANCE,
     val defaultDpi: Int = 300,
     val defaultPageSize: PdfPageSize = PdfPageSize.A4,
-    val themeMode: String = "system" // "system", "light", "dark"
+    val themeMode: String = "system", // "system", "light", "dark"
+    val hybridServerEnabled: Boolean = true, // Auto-use Ultra-Accurate private server when URL configured; instant offline fallback otherwise
+    val hybridServerUrl: String = "",
+    val hybridServerToken: String = ""
 ) {
     fun toDefaultPdfQuality(): PdfQuality = when {
         defaultDpi <= 150 -> PdfQuality.SMALL
@@ -41,12 +44,18 @@ class UserPreferencesRepository(context: Context) {
         val rawDpi = prefs.getInt("default_dpi", 300).coerceIn(150, 300)
         val rawTheme = prefs.getString("theme_mode", "system") ?: "system"
         val validTheme = if (rawTheme in listOf("system", "light", "dark")) rawTheme else "system"
+        val hybridEnabled = prefs.getBoolean("hybrid_server_enabled", true)
+        val hybridUrl = prefs.getString("hybrid_server_url", "") ?: ""
+        val hybridToken = prefs.getString("hybrid_server_token", "") ?: ""
 
         return AppPreferences(
             defaultFilter = filterType,
             defaultDpi = rawDpi,
             defaultPageSize = pageSize,
-            themeMode = validTheme
+            themeMode = validTheme,
+            hybridServerEnabled = hybridEnabled,
+            hybridServerUrl = hybridUrl,
+            hybridServerToken = hybridToken
         )
     }
 
@@ -61,6 +70,9 @@ class UserPreferencesRepository(context: Context) {
                 putInt("default_dpi", newPrefs.defaultDpi)
                 putString("default_page_size", newPrefs.defaultPageSize.name)
                 putString("theme_mode", newPrefs.themeMode)
+                putBoolean("hybrid_server_enabled", newPrefs.hybridServerEnabled)
+                putString("hybrid_server_url", newPrefs.hybridServerUrl.trim())
+                putString("hybrid_server_token", newPrefs.hybridServerToken.trim())
                 apply()
             }
         }

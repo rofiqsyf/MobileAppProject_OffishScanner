@@ -84,6 +84,13 @@
             box-shadow: none !important;
             margin: 0 auto !important;
             background: #ffffff !important;
+            display: block !important;
+            overflow: visible !important;
+            position: relative !important;
+            width: 100% !important;
+            min-height: 0 !important;
+            height: auto !important;
+            padding: 0 !important;
             page-break-after: always;
             break-after: page;
         }
@@ -93,8 +100,74 @@
             break-after: auto !important;
         }
 
+        table.offish-page-frame {
+            width: 100% !important;
+            border-collapse: collapse !important;
+            border: none !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            table-layout: fixed !important;
+        }
+
+        table.offish-page-frame > thead {
+            display: table-header-group !important;
+        }
+
+        table.offish-page-frame > tfoot {
+            display: table-footer-group !important;
+        }
+
+        table.offish-page-frame > thead > tr > td,
+        table.offish-page-frame > tbody > tr > td,
+        table.offish-page-frame > tfoot > tr > td {
+            border: none !important;
+            padding: 0 !important;
+            vertical-align: top !important;
+        }
+
+        .offish-running-header {
+            width: 100% !important;
+            overflow: visible !important;
+        }
+
+        .offish-running-footer {
+            width: 100% !important;
+            overflow: visible !important;
+        }
+
+        table:not(.offish-page-frame) tr {
+            page-break-inside: avoid;
+            break-inside: avoid;
+        }
+
+        table:not(.offish-page-frame) thead {
+            display: table-header-group;
+        }
+
+        h1, h2, h3, h4 {
+            page-break-after: avoid;
+            break-after: avoid;
+        }
+
         table {
             border-collapse: collapse;
+        }
+
+        math {
+            font-family: 'Cambria', 'Times New Roman', serif;
+            font-size: 1.02em;
+        }
+
+        .offish-chart-svg svg {
+            max-width: 100%;
+            height: auto;
+            page-break-inside: avoid;
+            break-inside: avoid;
+        }
+
+        .offish-math-block {
+            page-break-inside: avoid;
+            break-inside: avoid;
         }
     </style>
     <style id="dynamic-page-style">
@@ -102,6 +175,8 @@
     </style>
     <script src="jszip.min.js"></script>
     <script src="docx-preview.min.js"></script>
+    <script src="omml_mathml.js"></script>
+    <script src="docx_charts.js"></script>
 </head>
 <body>
     <div id="docx-root"></div>
@@ -142,7 +217,7 @@
                         if (PUA_MAP[code]) {
                             out += PUA_MAP[code];
                             changed = true;
-                        } else if (code >= 0xF020 && code <= 0xF0FF) {
+                        } else if (isWingdings && code >= 0xF020 && code <= 0xF0FF) {
                             const lowChar = String.fromCharCode(code & 0xFF);
                             out += WINGDINGS_ASCII[lowChar] || lowChar;
                             changed = true;
@@ -160,6 +235,19 @@
                         }
                     }
                 }
+            }
+
+            function parsePtMargin(cssVal, fallbackPt) {
+                if (!cssVal) return fallbackPt;
+                const s = String(cssVal).trim().toLowerCase();
+                const num = parseFloat(s);
+                if (!isFinite(num) || num < 0) return fallbackPt;
+                if (s.endsWith('pt')) return num;
+                if (s.endsWith('in')) return num * 72.0;
+                if (s.endsWith('mm')) return num * 72.0 / 25.4;
+                if (s.endsWith('cm')) return num * 72.0 / 2.54;
+                if (s.endsWith('px')) return num * 0.75;
+                return num;
             }
 
             function parsePtDimension(cssVal, fallbackPt) {
@@ -214,10 +302,28 @@
                     }
 
                     let bytes = decodeChunksToUint8Array();
+                    let activeBuffer = bytes.buffer;
+                    bytes = null; // Release typed view immediately
+
+                    let mathMap = {};
+                    let chartMap = {};
+
+                    // Stage 1 pre-processors: convert OMML (<m:oMath>) -> MathML & DrawingML Charts -> SVG
+                    if (window.OffishOmml && window.OffishOmml.extractAndInjectOmmlPlaceholders) {
+                        const ommlRes = await window.OffishOmml.extractAndInjectOmmlPlaceholders(activeBuffer);
+                        activeBuffer = ommlRes.buffer;
+                        mathMap = ommlRes.mathMap || {};
+                    }
+                    if (window.OffishCharts && window.OffishCharts.extractAndInjectChartPlaceholders) {
+                        const chartRes = await window.OffishCharts.extractAndInjectChartPlaceholders(activeBuffer);
+                        activeBuffer = chartRes.buffer;
+                        chartMap = chartRes.chartMap || {};
+                    }
+
                     const container = document.getElementById('docx-root');
                     container.innerHTML = '';
 
-                    await docx.renderAsync(bytes.buffer, container, null, {
+                    await docx.renderAsync(activeBuffer, container, null, {
                         className: 'docx',
                         inWrapper: true,
                         ignoreWidth: false,
@@ -232,26 +338,146 @@
                         renderFootnotes: true,
                         renderEndnotes: true
                     });
-                    bytes = null; // Release ArrayBuffer for V8 GC immediately after DOM construction
+                    activeBuffer = null; // Release ArrayBuffer for V8 GC immediately after DOM construction
+
+                    if (window.OffishOmml && window.OffishOmml.hydrateMathPlaceholders) {
+                        window.OffishOmml.hydrateMathPlaceholders(container, mathMap);
+                    }
+                    if (window.OffishCharts && window.OffishCharts.hydrateChartPlaceholders) {
+                        window.OffishCharts.hydrateChartPlaceholders(container, chartMap);
+                    }
+                    mathMap = null;
+                    chartMap = null;
 
                     normalizeSymbolGlyphs(container);
 
                     const sections = Array.from(container.querySelectorAll('section.docx'));
+                    // Populate dynamic page counter fields ONLY inside headers/footers to avoid altering body prose
+                    const totalPages = sections.length;
+                    sections.forEach((sec, idx) => {
+                        const hfNodes = sec.querySelectorAll('header, footer, .docx-header, .docx-footer');
+                        hfNodes.forEach(hf => {
+                            const walker = document.createTreeWalker(hf, NodeFilter.SHOW_TEXT, null);
+                            let tNode;
+                            while ((tNode = walker.nextNode())) {
+                                const v = tNode.nodeValue;
+                                if (!v) continue;
+                                if (v.indexOf('NUMPAGES') >= 0 || v.indexOf('PAGE') >= 0) {
+                                    tNode.nodeValue = v
+                                        .replace(/\{\s*NUMPAGES\s*\}/g, String(totalPages))
+                                        .replace(/\{\s*PAGE\s*\}/g, String(idx + 1));
+                                }
+                            }
+                        });
+                    });
                     let wPt = 595.3;
                     let hPt = 841.9;
+                    let padTopPt = 56.7;
+                    let padRightPt = 56.7;
+                    let padBottomPt = 56.7;
+                    let padLeftPt = 56.7;
+
                     if (sections.length > 0) {
-                        wPt = parsePtDimension(sections[0].style.width, 595.3);
-                        hPt = parsePtDimension(sections[0].style.minHeight || sections[0].style.height, 841.9);
+                        const s0 = sections[0];
+                        wPt = parsePtDimension(s0.style.width, 595.3);
+                        hPt = parsePtDimension(s0.style.minHeight || s0.style.height, 841.9);
+                        padTopPt = Math.max(24.0, Math.min(144.0, parsePtMargin(s0.style.paddingTop, 56.7)));
+                        padRightPt = Math.max(24.0, Math.min(144.0, parsePtMargin(s0.style.paddingRight, 56.7)));
+                        padBottomPt = Math.max(24.0, Math.min(144.0, parsePtMargin(s0.style.paddingBottom, 56.7)));
+                        padLeftPt = Math.max(24.0, Math.min(144.0, parsePtMargin(s0.style.paddingLeft, 56.7)));
                     }
 
-                    // Prevent Blink sub-pixel overflow (1.2pt safety tolerance) from inserting blank pages
+                    let anyHeader = false;
+                    let anyFooter = false;
+                    const hdrEdgePt = Math.min(padTopPt * 0.5, 28.0);
+                    const ftrEdgePt = Math.min(padBottomPt * 0.5, 28.0);
+
+                    // Wrap each section in a repeating <thead>/<tfoot> print frame when headers/footers exist,
+                    // and enforce real @page margins so EVERY printed page preserves margins & headers/footers!
                     for (const sec of sections) {
-                        const secH = parsePtDimension(sec.style.minHeight || sec.style.height, hPt);
-                        sec.style.minHeight = Math.max(72, secH - 1.2).toFixed(2) + 'pt';
+                        const hdr = sec.querySelector(':scope > header');
+                        const ftr = sec.querySelector(':scope > footer');
+                        const hasHdr = !!(hdr && (hdr.textContent.trim().length > 0 || hdr.querySelector('img, svg, table')));
+                        const hasFtr = !!(ftr && (ftr.textContent.trim().length > 0 || ftr.querySelector('img, svg, table')));
+                        if (hasHdr) anyHeader = true;
+                        if (hasFtr) anyFooter = true;
+
+                        // Clear inline section dimensions/paddings so @page margin governs every page uniformly
+                        sec.style.padding = '0';
+                        sec.style.width = '100%';
+                        sec.style.minHeight = '0';
+                        sec.style.height = 'auto';
+                        sec.style.overflow = 'visible';
+
+                        if (hdr) {
+                            hdr.style.margin = '0';
+                            hdr.style.minHeight = '0';
+                        }
+                        if (ftr) {
+                            ftr.style.margin = '0';
+                            ftr.style.minHeight = '0';
+                        }
+
+                        if (hasHdr || hasFtr) {
+                            const frame = document.createElement('table');
+                            frame.className = 'offish-page-frame';
+
+                            if (hasHdr && hdr) {
+                                sec.removeChild(hdr);
+                                const thead = document.createElement('thead');
+                                const tr = document.createElement('tr');
+                                const td = document.createElement('td');
+                                const wrap = document.createElement('div');
+                                wrap.className = 'offish-running-header';
+                                wrap.style.paddingBottom = Math.max(10.0, padTopPt - hdrEdgePt).toFixed(1) + 'pt';
+                                wrap.appendChild(hdr);
+                                td.appendChild(wrap);
+                                tr.appendChild(td);
+                                thead.appendChild(tr);
+                                frame.appendChild(thead);
+                            } else if (hdr) {
+                                sec.removeChild(hdr);
+                            }
+
+                            if (hasFtr && ftr) {
+                                sec.removeChild(ftr);
+                                const tfoot = document.createElement('tfoot');
+                                const tr = document.createElement('tr');
+                                const td = document.createElement('td');
+                                const wrap = document.createElement('div');
+                                wrap.className = 'offish-running-footer';
+                                wrap.style.paddingTop = Math.max(10.0, padBottomPt - ftrEdgePt).toFixed(1) + 'pt';
+                                wrap.appendChild(ftr);
+                                td.appendChild(wrap);
+                                tr.appendChild(td);
+                                tfoot.appendChild(tr);
+                                frame.appendChild(tfoot);
+                            } else if (ftr) {
+                                sec.removeChild(ftr);
+                            }
+
+                            const tbody = document.createElement('tbody');
+                            const btr = document.createElement('tr');
+                            const btd = document.createElement('td');
+                            while (sec.firstChild) {
+                                btd.appendChild(sec.firstChild);
+                            }
+                            btr.appendChild(btd);
+                            tbody.appendChild(btr);
+                            frame.appendChild(tbody);
+                            sec.appendChild(frame);
+                        } else {
+                            if (hdr) sec.removeChild(hdr);
+                            if (ftr) sec.removeChild(ftr);
+                        }
                     }
 
+                    const pageTopMargin = anyHeader ? hdrEdgePt : padTopPt;
+                    const pageBottomMargin = anyFooter ? ftrEdgePt : padBottomPt;
                     const pageStyle = document.getElementById('dynamic-page-style');
-                    pageStyle.textContent = '@page { size: ' + wPt.toFixed(2) + 'pt ' + hPt.toFixed(2) + 'pt; margin: 0; }';
+                    pageStyle.textContent = '@page { size: ' + wPt.toFixed(2) + 'pt ' + hPt.toFixed(2) + 'pt; margin: ' +
+                        pageTopMargin.toFixed(2) + 'pt ' + padRightPt.toFixed(2) + 'pt ' +
+                        pageBottomMargin.toFixed(2) + 'pt ' + padLeftPt.toFixed(2) + 'pt; }';
 
                     if (document.fonts && document.fonts.ready) {
                         await document.fonts.ready;

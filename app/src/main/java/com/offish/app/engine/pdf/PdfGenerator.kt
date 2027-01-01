@@ -31,7 +31,8 @@ object PdfGenerator {
         val pageSpecs = mutableListOf<DirectPdfPageSpec>()
 
         for (page in pages) {
-            val useOriginal = page.processedImagePath.isNullOrBlank()
+            val useOriginal = page.processedImagePath.isNullOrBlank() ||
+                page.processedImagePath == page.originalImagePath
             val imagePath = page.processedImagePath ?: page.originalImagePath
             var bitmap = BitmapUtils.decodeSampledBitmap(imagePath, quality.maxDimension) ?: continue
 

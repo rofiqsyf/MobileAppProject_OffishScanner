@@ -117,7 +117,7 @@ fun NavGraph(
                             )
                         )
                     }
-                } catch (e: Exception) {
+                } catch (e: Throwable) {
                     e.printStackTrace()
                 }
             }
@@ -152,9 +152,9 @@ fun NavGraph(
                                 renderer.openPage(i).use { page ->
                                     val w = page.width.coerceAtLeast(1)
                                     val h = page.height.coerceAtLeast(1)
-                                    val scale = (200f / 72f).coerceAtMost(2200f / maxOf(w, h).toFloat()).coerceAtLeast(0.5f)
-                                    val bmpW = (w * scale).roundToInt().coerceAtLeast(100)
-                                    val bmpH = (h * scale).roundToInt().coerceAtLeast(100)
+                                    val scale = minOf(200f / 72f, 2200f / maxOf(w, h).toFloat())
+                                    val bmpW = (w * scale).roundToInt().coerceIn(100, 2200)
+                                    val bmpH = (h * scale).roundToInt().coerceIn(100, 2200)
                                     val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
                                     try {
                                         bmp.eraseColor(AndroidColor.WHITE)
@@ -180,7 +180,7 @@ fun NavGraph(
                         }
                     }
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 e.printStackTrace()
             } finally {
                 tempPdf?.delete()
@@ -226,35 +226,54 @@ fun NavGraph(
                 globalBusyMessage = "Mengimpor berkas PDF…"
                 scope.launch(Dispatchers.IO) {
                     val uri = payload.uris.first()
-                    val copied = FileUtils.copyUriToCache(context, uri, "shared_pdf")
-                    if (copied != null) {
-                        val rawTitle = FileUtils.getFileName(context, uri)?.replace(Regex("\\.pdf$", RegexOption.IGNORE_CASE), "") ?: "Dokumen_Masuk"
-                        val safeTitle = rawTitle.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifBlank { "Dokumen_Masuk" }
-                        val destFile = File(context.filesDir, "documents/${safeTitle}_${UUID.randomUUID().toString().take(6)}.pdf")
-                        destFile.parentFile?.mkdirs()
-                        copied.copyTo(destFile, overwrite = true)
-                        copied.delete()
-                        val pageCount = FileUtils.getPdfPageCount(destFile).coerceAtLeast(1)
-                        val doc = Document(
-                            id = UUID.randomUUID().toString(),
-                            title = safeTitle,
-                            pdfPath = destFile.absolutePath,
-                            thumbnailPath = null,
-                            pageCount = pageCount,
-                            fileSize = destFile.length(),
-                            createdAt = System.currentTimeMillis(),
-                            updatedAt = System.currentTimeMillis(),
-                            tags = listOf("Impor")
-                        )
-                        documentRepository.saveDocument(doc)
-                        withContext(Dispatchers.Main) {
-                            globalBusyMessage = null
-                            navController.navigate(Screen.Viewer.createRoute(doc.id))
+                    var destFile: File? = null
+                    try {
+                        val copied = FileUtils.copyUriToCache(context, uri, "shared_pdf")
+                        if (copied != null) {
+                            val rawTitle = FileUtils.getFileName(context, uri)?.replace(Regex("\\.pdf$", RegexOption.IGNORE_CASE), "") ?: "Dokumen_Masuk"
+                            val safeTitle = rawTitle.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifBlank { "Dokumen_Masuk" }
+                            val target = File(context.filesDir, "documents/${safeTitle}_${UUID.randomUUID().toString().take(6)}.pdf")
+                            destFile = target
+                            target.parentFile?.mkdirs()
+                            copied.copyTo(target, overwrite = true)
+                            copied.delete()
+                            val pageCount = FileUtils.getPdfPageCount(target)
+                            if (pageCount <= 0) {
+                                target.delete()
+                                withContext(Dispatchers.Main) {
+                                    globalBusyMessage = null
+                                    Toast.makeText(context, "Berkas PDF rusak atau terenkripsi.", Toast.LENGTH_LONG).show()
+                                }
+                            } else {
+                                val doc = Document(
+                                    id = UUID.randomUUID().toString(),
+                                    title = safeTitle,
+                                    pdfPath = target.absolutePath,
+                                    thumbnailPath = null,
+                                    pageCount = pageCount,
+                                    fileSize = target.length(),
+                                    createdAt = System.currentTimeMillis(),
+                                    updatedAt = System.currentTimeMillis(),
+                                    tags = listOf("Impor")
+                                )
+                                documentRepository.saveDocument(doc)
+                                withContext(Dispatchers.Main) {
+                                    globalBusyMessage = null
+                                    navController.navigate(Screen.Viewer.createRoute(doc.id))
+                                }
+                            }
+                        } else {
+                            withContext(Dispatchers.Main) {
+                                globalBusyMessage = null
+                                Toast.makeText(context, "Gagal membaca berkas PDF yang dibagikan.", Toast.LENGTH_LONG).show()
+                            }
                         }
-                    } else {
+                    } catch (e: Throwable) {
+                        destFile?.delete()
+                        e.printStackTrace()
                         withContext(Dispatchers.Main) {
                             globalBusyMessage = null
-                            Toast.makeText(context, "Gagal membaca berkas PDF yang dibagikan.", Toast.LENGTH_LONG).show()
+                            Toast.makeText(context, "Gagal mengimpor PDF: ${e.message}", Toast.LENGTH_LONG).show()
                         }
                     }
                 }
@@ -365,6 +384,9 @@ fun NavGraph(
                             pendingCropPage = pageToCrop
                             isEditingFromCrop = true
                             navController.navigate(Screen.Crop.route)
+                        },
+                        onPagesChanged = { updatedPages ->
+                            pagesForEditor = updatedPages
                         },
                         onProceedToExport = { pages ->
                             pagesToExport = pages

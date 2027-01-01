@@ -293,6 +293,8 @@ class WordToPdfConverterTest {
         val requiredAssets = listOf(
             "docx_engine/jszip.min.js",
             "docx_engine/docx-preview.min.js",
+            "docx_engine/omml_mathml.js",
+            "docx_engine/docx_charts.js",
             "docx_engine/docx_renderer.html",
             "fonts/Carlito-Regular.ttf",
             "fonts/Carlito-Bold.ttf",
@@ -315,5 +317,18 @@ class WordToPdfConverterTest {
             val file = java.io.File(assetsRoot!!, relPath)
             assertTrue("Missing bundled offline asset: $relPath", file.isFile && file.length() > 1024L)
         }
+        val html = java.io.File(assetsRoot!!, "docx_engine/docx_renderer.html").readText(Charsets.UTF_8)
+        assertTrue("docx_renderer.html must load omml_mathml.js", html.contains("omml_mathml.js"))
+        assertTrue("docx_renderer.html must load docx_charts.js", html.contains("docx_charts.js"))
+        assertTrue("docx_renderer.html must hydrate math placeholders", html.contains("hydrateMathPlaceholders"))
+        assertTrue("docx_renderer.html must hydrate SVG charts", html.contains("hydrateChartPlaceholders"))
+        assertTrue("docx_renderer.html must enforce real @page margins per page (never hardcoded margin: 0 on dynamic style)", html.contains("pageTopMargin.toFixed(2)"))
+        assertTrue("docx_renderer.html must use repeating thead/tfoot print frame for headers & footers", html.contains("offish-page-frame"))
+
+        // Verify AndroidManifest grants INTERNET & allows cleartext LAN for self-hosted Mode Ultra-Akurat
+        val manifestFile = java.io.File(assetsRoot.parentFile, "AndroidManifest.xml")
+        val manifestText = manifestFile.readText(Charsets.UTF_8)
+        assertTrue("AndroidManifest must declare INTERNET permission for HybridServerConverter", manifestText.contains("android.permission.INTERNET"))
+        assertTrue("AndroidManifest must allow cleartext LAN traffic for self-hosted HTTP server", manifestText.contains("usesCleartextTraffic=\"true\""))
     }
 }

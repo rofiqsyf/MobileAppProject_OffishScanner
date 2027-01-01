@@ -35,7 +35,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -92,6 +94,9 @@ fun SettingsScreen(
 
     var showFilterDialog by remember { mutableStateOf(false) }
     var showClearCacheConfirm by remember { mutableStateOf(false) }
+    var showHybridDialog by remember { mutableStateOf(false) }
+    var hybridUrlInput by remember(prefs.hybridServerUrl) { mutableStateOf(prefs.hybridServerUrl) }
+    var hybridTokenInput by remember(prefs.hybridServerToken) { mutableStateOf(prefs.hybridServerToken) }
     var cacheSizeBytes by remember { mutableLongStateOf(0L) }
 
     val appVersion = remember(context) {
@@ -173,37 +178,21 @@ fun SettingsScreen(
                         OffishBrandLogo(size = 50.dp)
 
                         Column(modifier = Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    "Offish Scanner",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Black,
-                                    fontSize = 18.sp
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(MaterialTheme.colorScheme.primaryContainer)
-                                        .padding(horizontal = 7.dp, vertical = 2.dp)
-                                ) {
-                                    Text(
-                                        "100% OFFLINE",
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        fontSize = 9.sp
-                                    )
-                                }
-                            }
+                            Text(
+                                "Offish Scanner",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Black,
+                                fontSize = 18.sp
+                            )
                             Spacer(modifier = Modifier.height(2.dp))
                             Text(
-                                "Pemindai & Editor PDF Lokal Tanpa Server",
+                                "Pemindai & Editor Dokumen",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                "Versi $appVersion • Mesin On-Device • Tanpa Iklan",
+                                "Versi $appVersion",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                                 fontWeight = FontWeight.SemiBold
@@ -339,9 +328,40 @@ fun SettingsScreen(
                     SettingRow(
                         icon = AppIcons.Security,
                         iconGradient = listOf(PaletteNavy, PaletteTealDark),
-                        title = "Privasi Lokal 100% Offline",
-                        subtitle = "Seluruh pemindaian, OCR, dan konversi diproses langsung di perangkat Anda tanpa transmisi internet."
+                        title = "Privasi Dokumen",
+                        subtitle = "Dokumen diproses dan disimpan langsung di perangkat Anda."
                     ) {}
+
+                    SettingsDivider()
+
+                    SettingRow(
+                        icon = AppIcons.ExportPdf,
+                        iconGradient = listOf(PaletteTeal, PaletteNavy),
+                        title = "Server Konversi",
+                        subtitle = if (prefs.hybridServerEnabled && prefs.hybridServerUrl.isNotBlank()) {
+                            prefs.hybridServerUrl
+                        } else {
+                            "Opsional • Gunakan server pribadi"
+                        },
+                        onClick = {
+                            hybridUrlInput = prefs.hybridServerUrl
+                            hybridTokenInput = prefs.hybridServerToken
+                            showHybridDialog = true
+                        }
+                    ) {
+                        Switch(
+                            checked = prefs.hybridServerEnabled,
+                            onCheckedChange = { enabled ->
+                                if (enabled && prefs.hybridServerUrl.isBlank()) {
+                                    hybridUrlInput = prefs.hybridServerUrl
+                                    hybridTokenInput = prefs.hybridServerToken
+                                    showHybridDialog = true
+                                } else {
+                                    preferencesRepository.updatePreferences { it.copy(hybridServerEnabled = enabled) }
+                                }
+                            }
+                        )
+                    }
                 }
             }
 
@@ -413,6 +433,73 @@ fun SettingsScreen(
                     }
                 }
             }
+        }
+
+        if (showHybridDialog) {
+            val trimmedCheck = hybridUrlInput.trim()
+            val urlIsInvalid = trimmedCheck.isNotEmpty() &&
+                !com.offish.app.engine.word.HybridServerConverter.isValidServerUrl(trimmedCheck)
+            AlertDialog(
+                onDismissRequest = { showHybridDialog = false },
+                title = { Text("Server Konversi", fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            "Masukkan alamat server konversi pribadi Anda. Kosongkan untuk memproses langsung di perangkat.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedTextField(
+                            value = hybridUrlInput,
+                            onValueChange = { hybridUrlInput = it },
+                            label = { Text("Alamat URL Server") },
+                            isError = urlIsInvalid,
+                            supportingText = if (urlIsInvalid) {
+                                { Text("Awali dengan http:// atau https://") }
+                            } else null,
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = hybridTokenInput,
+                            onValueChange = { hybridTokenInput = it },
+                            label = { Text("Token Akses (opsional)") },
+                            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        enabled = !urlIsInvalid,
+                        onClick = {
+                            val trimmedUrl = hybridUrlInput.trim()
+                            preferencesRepository.updatePreferences {
+                                it.copy(
+                                    hybridServerUrl = trimmedUrl,
+                                    hybridServerToken = hybridTokenInput.trim(),
+                                    hybridServerEnabled = true
+                                )
+                            }
+                            showHybridDialog = false
+                            Toast.makeText(
+                                context,
+                                if (trimmedUrl.isNotBlank()) "Pengaturan server disimpan" else "Konversi diatur ke perangkat",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    ) { Text("Simpan") }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = {
+                            preferencesRepository.updatePreferences { it.copy(hybridServerEnabled = false) }
+                            showHybridDialog = false
+                        }
+                    ) { Text("Matikan") }
+                }
+            )
         }
 
         // Scrollable Default Filter Dialog

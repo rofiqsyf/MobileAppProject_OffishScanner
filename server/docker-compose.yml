@@ -1,0 +1,19 @@
+services:
+  gotenberg:
+    image: gotenberg/gotenberg:8
+    container_name: offish-gotenberg
+    restart: unless-stopped
+    expose:
+      - "3000"
+
+  offish-ultra-api:
+    build: .
+    container_name: offish-ultra-api
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      - GOTENBERG_URL=http://gotenberg:3000
+      - OFFISH_API_TOKEN=${OFFISH_API_TOKEN:-}
+    depends_on:
+      - gotenberg

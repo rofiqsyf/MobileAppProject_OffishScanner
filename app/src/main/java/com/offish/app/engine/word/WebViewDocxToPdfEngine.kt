@@ -140,9 +140,12 @@ internal object WebViewDocxToPdfEngine {
                         }
                     }
 
+                    val feedStarted = AtomicBoolean(false)
                     wv.addJavascriptInterface(bridge, "OffishBridge")
                     wv.webViewClient = object : WebViewClient() {
                         override fun onPageFinished(view: WebView?, url: String?) {
+                            // Ignore duplicate or non-target onPageFinished callbacks once feeding has started
+                            if (!feedStarted.compareAndSet(false, true)) return
                             val bytesToFeed = rawBytes
                             rawBytes = null // Release Kotlin heap reference immediately after feeding
                             if (view == null || completed.get() || bytesToFeed == null) {

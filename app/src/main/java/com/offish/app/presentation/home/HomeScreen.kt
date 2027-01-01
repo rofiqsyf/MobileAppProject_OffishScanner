@@ -141,7 +141,7 @@ fun HomeScreen(
                                 fontSize = 20.sp
                             )
                             Text(
-                                "Pemindai & Editor PDF 100% Offline",
+                                "Pemindai & Dokumen",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -263,33 +263,17 @@ fun HomeScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(Color(0xFFC8D9E6).copy(alpha = 0.25f))
-                                            .padding(horizontal = 8.dp, vertical = 3.dp)
-                                    ) {
-                                        Text(
-                                            "100% OFFLINE • PRIVASI AMAN UU PDP",
-                                            color = Color(0xFFC8D9E6),
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 9.sp
-                                        )
-                                    }
-
-                                    Spacer(modifier = Modifier.height(10.dp))
-
                                     Text(
-                                        "Pindai Dokumen Cerdas",
+                                        "Pindai Dokumen",
                                         style = MaterialTheme.typography.headlineSmall,
                                         color = Color.White,
                                         fontWeight = FontWeight.Black
                                     )
                                     Text(
-                                        "Auto-crop deteksi 4 sudut, perataan homografi, dan 8 filter teks jernih bebas watermark.",
+                                        "Rapikan sudut, tingkatkan kejelasan, dan simpan ke PDF.",
                                         style = MaterialTheme.typography.bodyMedium,
-                                        color = Color.White.copy(alpha = 0.9f),
-                                        fontSize = 12.sp,
+                                        color = Color.White.copy(alpha = 0.88f),
+                                        fontSize = 12.5.sp,
                                         modifier = Modifier.padding(top = 4.dp)
                                     )
                                 }

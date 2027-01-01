@@ -93,8 +93,9 @@ fun IdCardScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            frontPreview?.let { if (!it.isRecycled) it.recycle() }
-            backPreview?.let { if (!it.isRecycled) it.recycle() }
+            // Detach references only; avoid manual recycle() while RenderThread may still draw the last frame
+            frontPreview = null
+            backPreview = null
         }
     }
 
@@ -109,15 +110,11 @@ fun IdCardScreen(
                 withContext(Dispatchers.Main) {
                     if (cachedFile != null && preview != null) {
                         if (targetFront) {
-                            val old = frontPreview
                             frontPath = cachedFile.absolutePath
                             frontPreview = preview
-                            if (old != null && old !== preview && !old.isRecycled) old.recycle()
                         } else {
-                            val old = backPreview
                             backPath = cachedFile.absolutePath
                             backPreview = preview
-                            if (old != null && old !== preview && !old.isRecycled) old.recycle()
                         }
                         createdDoc = null
                     } else {

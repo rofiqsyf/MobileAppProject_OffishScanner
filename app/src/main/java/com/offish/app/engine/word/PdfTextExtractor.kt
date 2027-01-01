@@ -196,19 +196,6 @@ object PdfTextExtractor {
 
         override fun writeString(text: String?, textPositions: MutableList<TextPosition>?) {
             if (text.isNullOrEmpty() || textPositions.isNullOrEmpty()) return
-            val first = textPositions.first()
-            val last = textPositions.last()
-            val fontName = first.font?.name ?: ""
-            val isBold = fontName.contains("Bold", ignoreCase = true) ||
-                fontName.contains("Black", ignoreCase = true) ||
-                fontName.contains("Heavy", ignoreCase = true) ||
-                fontName.contains("Semibold", ignoreCase = true)
-            val isItalic = fontName.contains("Italic", ignoreCase = true) ||
-                fontName.contains("Oblique", ignoreCase = true)
-            val fontSize = first.fontSizeInPt.takeIf { it > 1f } ?: first.yScale.coerceIn(6f, 72f)
-            val bottomUpY = pageHeightPt - first.yDirAdj
-            val startX = first.xDirAdj
-            val endX = (last.xDirAdj + last.widthDirAdj).coerceAtLeast(startX + 1f)
 
             val colorHex = try {
                 val rgb = graphicsState?.nonStrokingColor?.toRGB()
@@ -218,19 +205,107 @@ object PdfTextExtractor {
                 } else null
             } catch (_: Throwable) { null }
 
-            spans.add(
-                TextSpan(
-                    text = text,
-                    x = startX,
-                    endX = endX,
-                    y = bottomUpY,
-                    fontSize = fontSize.coerceIn(5f, 96f),
-                    isBold = isBold,
-                    isItalic = isItalic,
-                    colorHex = colorHex,
-                    fontName = cleanPdfFontFamily(fontName)
-                )
-            )
+            // Walk glyph-by-glyph using real xDirAdj/widthDirAdj coordinates so:
+            // 1) Tight kerning ("Aplikasi", "202", "Junior") never gets fake spaces injected
+            // 2) Wide horizontal gaps (> max(1.35 * fontSize, 11.5pt)) split into distinct table-column spans!
+            val sb = StringBuilder()
+            var segStartX = 0f
+            var segEndX = 0f
+            var segBottomUpY = 0f
+            var segFontSize = 11f
+            var segBold = false
+            var segItalic = false
+            var segFontFamily: String? = null
+            var hasOpenSeg = false
+
+            fun flushSeg() {
+                if (!hasOpenSeg) return
+                val out = sb.toString().trim()
+                if (out.isNotEmpty()) {
+                    spans.add(
+                        TextSpan(
+                            text = out,
+                            x = segStartX,
+                            endX = segEndX.coerceAtLeast(segStartX + 1f),
+                            y = segBottomUpY,
+                            fontSize = segFontSize.coerceIn(5f, 96f),
+                            isBold = segBold,
+                            isItalic = segItalic,
+                            colorHex = colorHex,
+                            fontName = segFontFamily
+                        )
+                    )
+                }
+                sb.setLength(0)
+                hasOpenSeg = false
+            }
+
+            for (tp in textPositions) {
+                val uni = tp.unicode ?: continue
+                if (uni.isEmpty()) continue
+                val fName = tp.font?.name ?: ""
+                val b = fName.contains("Bold", ignoreCase = true) ||
+                    fName.contains("Black", ignoreCase = true) ||
+                    fName.contains("Heavy", ignoreCase = true) ||
+                    fName.contains("Semibold", ignoreCase = true)
+                val it = fName.contains("Italic", ignoreCase = true) ||
+                    fName.contains("Oblique", ignoreCase = true)
+                val fs = (tp.fontSizeInPt.takeIf { s -> s > 1f } ?: tp.yScale.coerceIn(6f, 72f)).coerceIn(5f, 96f)
+                val gx = tp.xDirAdj
+                val gw = tp.widthDirAdj.coerceAtLeast(0.5f)
+                val gy = pageHeightPt - tp.yDirAdj
+
+                if (uni.all { ch -> ch.isWhitespace() }) {
+                    // Explicit PDF space glyph: record a single space if within normal word gap
+                    if (hasOpenSeg && !sb.endsWith(" ")) {
+                        val gapFromEnd = (gx + gw) - segEndX
+                        if (gapFromEnd > max(fs * 1.45f, 12f)) {
+                            flushSeg()
+                        } else {
+                            sb.append(' ')
+                        }
+                    }
+                    continue
+                }
+
+                if (!hasOpenSeg) {
+                    segStartX = gx
+                    segEndX = gx + gw
+                    segBottomUpY = gy
+                    segFontSize = fs
+                    segBold = b
+                    segItalic = it
+                    segFontFamily = cleanPdfFontFamily(fName)
+                    sb.append(uni)
+                    hasOpenSeg = true
+                } else {
+                    val gap = gx - segEndX
+                    val yDiff = abs(gy - segBottomUpY)
+                    val styleChanged = b != segBold || it != segItalic || abs(fs - segFontSize) > 1.2f
+                    val colGapThreshold = max(segFontSize * 1.38f, 11.5f)
+                    val wordSpaceThreshold = (segFontSize * 0.17f).coerceAtLeast(1.35f)
+
+                    if (yDiff > segFontSize * 0.55f || gap > colGapThreshold || gap < -segFontSize * 1.5f || styleChanged) {
+                        flushSeg()
+                        segStartX = gx
+                        segEndX = gx + gw
+                        segBottomUpY = gy
+                        segFontSize = fs
+                        segBold = b
+                        segItalic = it
+                        segFontFamily = cleanPdfFontFamily(fName)
+                        sb.append(uni)
+                        hasOpenSeg = true
+                    } else {
+                        if (gap > wordSpaceThreshold && !sb.endsWith(" ")) {
+                            sb.append(' ')
+                        }
+                        sb.append(uni)
+                        segEndX = max(segEndX, gx + gw)
+                    }
+                }
+            }
+            flushSeg()
         }
     }
 

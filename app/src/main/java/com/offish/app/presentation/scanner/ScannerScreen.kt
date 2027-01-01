@@ -167,6 +167,8 @@ fun ScannerScreen(
     var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
     var imageCaptureRef by remember { mutableStateOf<ImageCapture?>(null) }
     var cameraControlRef by remember { mutableStateOf<Camera?>(null) }
+    var cameraProviderRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    var isDisposed by remember { mutableStateOf(false) }
     var focusPoint by remember { mutableStateOf<Offset?>(null) }
 
     LaunchedEffect(focusPoint) {
@@ -179,8 +181,12 @@ fun ScannerScreen(
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
     DisposableEffect(Unit) {
         onDispose {
+            isDisposed = true
             try {
                 cameraControlRef?.cameraControl?.enableTorch(false)
+            } catch (_: Exception) {}
+            try {
+                cameraProviderRef?.unbindAll()
             } catch (_: Exception) {}
             cameraExecutor.shutdown()
         }
@@ -196,11 +202,11 @@ fun ScannerScreen(
     val galleryLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetMultipleContents()
     ) { uris: List<Uri> ->
-        if (uris.isNotEmpty()) {
+        if (uris.isNotEmpty() && !isCapturing) {
             isCapturing = true
+            val startPageNum = capturedPages.size + 1
             scope.launch(Dispatchers.IO) {
                 val imported = mutableListOf<DocumentPage>()
-                val startPageNum = capturedPages.size + 1
                 for ((idx, uri) in uris.withIndex()) {
                     try {
                         val tempFile = BitmapUtils.importUriToCacheFile(context, uri, 3508)
@@ -218,7 +224,7 @@ fun ScannerScreen(
                                 )
                             )
                         }
-                    } catch (e: Exception) {
+                    } catch (e: Throwable) {
                         e.printStackTrace()
                     }
                 }
@@ -290,7 +296,7 @@ fun ScannerScreen(
                 )
 
                 Text(
-                    "Offish Scanner memproses kamera secara 100% lokal tanpa upload ke server. Berikan izin kamera untuk memindai dokumen.",
+                    "Izinkan akses kamera untuk memindai dokumen.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = Color.White.copy(alpha = 0.78f),
                     textAlign = TextAlign.Center
@@ -344,19 +350,23 @@ fun ScannerScreen(
 
                 val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
                 cameraProviderFuture.addListener({
-                    val cameraProvider = cameraProviderFuture.get()
-                    val preview = Preview.Builder().build().also {
-                        it.setSurfaceProvider(previewView.surfaceProvider)
-                    }
-
-                    val imageCapture = ImageCapture.Builder()
-                        .setFlashMode(flashMode)
-                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-                        .setJpegQuality(98)
-                        .build()
-                    imageCaptureRef = imageCapture
-
                     try {
+                        if (isDisposed || lifecycleOwner.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.DESTROYED) {
+                            return@addListener
+                        }
+                        val cameraProvider = cameraProviderFuture.get()
+                        cameraProviderRef = cameraProvider
+                        val preview = Preview.Builder().build().also {
+                            it.setSurfaceProvider(previewView.surfaceProvider)
+                        }
+
+                        val imageCapture = ImageCapture.Builder()
+                            .setFlashMode(flashMode)
+                            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                            .setJpegQuality(98)
+                            .build()
+                        imageCaptureRef = imageCapture
+
                         cameraProvider.unbindAll()
                         val cam = cameraProvider.bindToLifecycle(
                             lifecycleOwner,
@@ -773,9 +783,16 @@ fun ScannerScreen(
                         .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    itemsIndexed(capturedPages) { index, page ->
-                        val thumbBmp = remember(page.processedImagePath ?: page.originalImagePath) {
-                            BitmapUtils.decodeSampledBitmap(page.processedImagePath ?: page.originalImagePath, 160)?.asImageBitmap()
+                    itemsIndexed(
+                        items = capturedPages,
+                        key = { _, page -> page.id }
+                    ) { index, page ->
+                        val thumbPath = page.processedImagePath ?: page.originalImagePath
+                        var thumbBmp by remember(page.id, thumbPath) { mutableStateOf<Bitmap?>(null) }
+                        LaunchedEffect(page.id, thumbPath) {
+                            thumbBmp = withContext(Dispatchers.IO) {
+                                BitmapUtils.decodeSampledBitmap(thumbPath, 140)
+                            }
                         }
                         Box(
                             modifier = Modifier
@@ -785,9 +802,10 @@ fun ScannerScreen(
                                 .border(1.5.dp, Color(0xFFC8D9E6), RoundedCornerShape(10.dp)),
                             contentAlignment = Alignment.Center
                         ) {
-                            if (thumbBmp != null) {
+                            val bmp = thumbBmp
+                            if (bmp != null && !bmp.isRecycled) {
                                 Image(
-                                    bitmap = thumbBmp,
+                                    bitmap = bmp.asImageBitmap(),
                                     contentDescription = "Hal ${index + 1}",
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()
@@ -808,7 +826,7 @@ fun ScannerScreen(
                                     fontSize = 10.sp
                                 )
                             }
-                            // Remove page button
+                            // Remove page button (lookup by stable id to prevent double-tap IndexOutOfBoundsException)
                             Box(
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
@@ -816,7 +834,7 @@ fun ScannerScreen(
                                     .size(18.dp)
                                     .clip(CircleShape)
                                     .background(Color(0xFFEF4444))
-                                    .clickable { capturedPages.removeAt(index) },
+                                    .clickable { capturedPages.removeAll { it.id == page.id } },
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(AppIcons.Close, contentDescription = "Hapus", tint = Color.White, modifier = Modifier.size(11.dp))
@@ -920,6 +938,9 @@ fun ScannerScreen(
                                 return@clickable
                             }
                             isCapturing = true
+                            val capturedMode = selectedMode
+                            val capturedKtpStep = ktpStep
+                            val capturedFilter = prefs.defaultFilter
                             val photoFile = File(context.cacheDir, "scan_${UUID.randomUUID()}.jpg")
                             val outputOptions = ImageCapture.OutputFileOptions.Builder(photoFile).build()
 
@@ -929,43 +950,53 @@ fun ScannerScreen(
                                 cameraExecutor,
                                 object : ImageCapture.OnImageSavedCallback {
                                     override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                                        val bmp = BitmapUtils.decodeSampledBitmap(photoFile.absolutePath, 3508)
+                                        val bmp = try {
+                                            BitmapUtils.decodeSampledBitmap(photoFile.absolutePath, 2560)
+                                        } catch (_: Throwable) {
+                                            null
+                                        }
                                         if (bmp != null) {
                                             try {
-                                                when (selectedMode) {
+                                                when (capturedMode) {
                                                     ScanMode.BOOK -> {
-                                                        val halfW = bmp.width / 2
+                                                        if (bmp.width < 2) {
+                                                            throw IllegalStateException("Lebar gambar buku tidak valid.")
+                                                        }
+                                                        val halfW = (bmp.width / 2).coerceAtLeast(1)
                                                         val leftBmp = Bitmap.createBitmap(bmp, 0, 0, halfW, bmp.height)
-                                                        val rightBmp = Bitmap.createBitmap(bmp, halfW, 0, bmp.width - halfW, bmp.height)
+                                                        val rightBmp = Bitmap.createBitmap(bmp, halfW, 0, (bmp.width - halfW).coerceAtLeast(1), bmp.height)
 
                                                         val leftFile = File(context.cacheDir, "book_left_${UUID.randomUUID()}.jpg")
                                                         val rightFile = File(context.cacheDir, "book_right_${UUID.randomUUID()}.jpg")
-                                                        FileOutputStream(leftFile).use { leftBmp.compress(Bitmap.CompressFormat.JPEG, 98, it) }
-                                                        FileOutputStream(rightFile).use { rightBmp.compress(Bitmap.CompressFormat.JPEG, 98, it) }
+                                                        try {
+                                                            FileOutputStream(leftFile).use { leftBmp.compress(Bitmap.CompressFormat.JPEG, 98, it) }
+                                                            FileOutputStream(rightFile).use { rightBmp.compress(Bitmap.CompressFormat.JPEG, 98, it) }
+                                                        } finally {
+                                                            if (!leftBmp.isRecycled) leftBmp.recycle()
+                                                            if (!rightBmp.isRecycled) rightBmp.recycle()
+                                                        }
+                                                        photoFile.delete()
 
                                                         val p1 = DocumentPage(
                                                             id = UUID.randomUUID().toString(),
-                                                            pageNumber = capturedPages.size + 1,
+                                                            pageNumber = 1,
                                                             originalImagePath = leftFile.absolutePath,
                                                             processedImagePath = leftFile.absolutePath,
-                                                            filterSettings = FilterSettings.defaultFor(prefs.defaultFilter)
+                                                            filterSettings = FilterSettings.defaultFor(capturedFilter)
                                                         )
                                                         val p2 = DocumentPage(
                                                             id = UUID.randomUUID().toString(),
-                                                            pageNumber = capturedPages.size + 2,
+                                                            pageNumber = 2,
                                                             originalImagePath = rightFile.absolutePath,
                                                             processedImagePath = rightFile.absolutePath,
-                                                            filterSettings = FilterSettings.defaultFor(prefs.defaultFilter)
+                                                            filterSettings = FilterSettings.defaultFor(capturedFilter)
                                                         )
-
-                                                        leftBmp.recycle()
-                                                        rightBmp.recycle()
-                                                        bmp.recycle()
 
                                                         scope.launch(Dispatchers.Main) {
                                                             isCapturing = false
-                                                            capturedPages.add(p1)
-                                                            capturedPages.add(p2)
+                                                            val base = capturedPages.size
+                                                            capturedPages.add(p1.copy(pageNumber = base + 1))
+                                                            capturedPages.add(p2.copy(pageNumber = base + 2))
                                                             Toast.makeText(context, "2 Halaman buku berhasil dipisah otomatis!", Toast.LENGTH_SHORT).show()
                                                             onProceedToEditor(capturedPages.toList())
                                                         }
@@ -995,83 +1026,91 @@ fun ScannerScreen(
                                                             fallbackKtpQuad
                                                         }
 
-                                                        val warped = PerspectiveTransform.warp(bmp, quad, 3508)
-                                                        val procFile = File(context.cacheDir, "ktp_${if (ktpStep == 0) "front" else "back"}_${UUID.randomUUID()}.jpg")
-                                                        FileOutputStream(procFile).use { warped.compress(Bitmap.CompressFormat.JPEG, 98, it) }
+                                                        val warped = PerspectiveTransform.warp(bmp, quad, 2560)
+                                                        val procFile = File(context.cacheDir, "ktp_${if (capturedKtpStep == 0) "front" else "back"}_${UUID.randomUUID()}.jpg")
+                                                        try {
+                                                            FileOutputStream(procFile).use { warped.compress(Bitmap.CompressFormat.JPEG, 98, it) }
+                                                        } finally {
+                                                            if (warped !== bmp && !warped.isRecycled) warped.recycle()
+                                                        }
 
                                                         val page = DocumentPage(
                                                             id = UUID.randomUUID().toString(),
-                                                            pageNumber = if (ktpStep == 0) 1 else 2,
+                                                            pageNumber = if (capturedKtpStep == 0) 1 else 2,
                                                             originalImagePath = photoFile.absolutePath,
                                                             processedImagePath = procFile.absolutePath,
                                                             cropQuad = quad,
                                                             filterSettings = FilterSettings.defaultFor(FilterType.ORIGINAL)
                                                         )
 
-                                                        bmp.recycle()
-                                                        if (warped != bmp) warped.recycle()
-
                                                         scope.launch(Dispatchers.Main) {
                                                             isCapturing = false
-                                                            if (ktpStep == 0) {
+                                                            if (capturedKtpStep == 0) {
                                                                 ktpFrontPage = page
                                                                 ktpStep = 1
                                                                 Toast.makeText(context, "Sisi Depan tersimpan! Balikkan kartu untuk sisi belakang.", Toast.LENGTH_LONG).show()
                                                             } else {
-                                                                val front = ktpFrontPage ?: page
-                                                                capturedPages.add(front)
-                                                                capturedPages.add(page)
-                                                                onProceedToEditor(capturedPages.toList())
+                                                                val front = ktpFrontPage
+                                                                ktpStep = 0
+                                                                ktpFrontPage = null
+                                                                val pairList = if (front != null && front.id != page.id) {
+                                                                    listOf(front.copy(pageNumber = 1), page.copy(pageNumber = 2))
+                                                                } else {
+                                                                    listOf(page.copy(pageNumber = 1))
+                                                                }
+                                                                onProceedToEditor(pairList)
                                                             }
                                                         }
                                                     }
 
                                                     ScanMode.WHITEBOARD -> {
                                                         val quad = EdgeDetector.detectDocumentCorners(bmp)
-                                                        val warped = PerspectiveTransform.warp(bmp, quad, 3508)
+                                                        val warped = PerspectiveTransform.warp(bmp, quad, 2560)
                                                         val procFile = File(context.cacheDir, "whiteboard_${UUID.randomUUID()}.jpg")
-                                                        FileOutputStream(procFile).use { warped.compress(Bitmap.CompressFormat.JPEG, 98, it) }
+                                                        try {
+                                                            FileOutputStream(procFile).use { warped.compress(Bitmap.CompressFormat.JPEG, 98, it) }
+                                                        } finally {
+                                                            if (warped !== bmp && !warped.isRecycled) warped.recycle()
+                                                        }
 
                                                         val page = DocumentPage(
                                                             id = UUID.randomUUID().toString(),
-                                                            pageNumber = capturedPages.size + 1,
+                                                            pageNumber = 1,
                                                             originalImagePath = photoFile.absolutePath,
                                                             processedImagePath = procFile.absolutePath,
                                                             cropQuad = quad,
                                                             filterSettings = FilterSettings.defaultFor(FilterType.WHITEBOARD)
                                                         )
 
-                                                        bmp.recycle()
-                                                        if (warped != bmp) warped.recycle()
-
                                                         scope.launch(Dispatchers.Main) {
                                                             isCapturing = false
-                                                            capturedPages.add(page)
+                                                            capturedPages.add(page.copy(pageNumber = capturedPages.size + 1))
                                                             onProceedToEditor(capturedPages.toList())
                                                         }
                                                     }
 
                                                     ScanMode.BATCH -> {
                                                         val quad = EdgeDetector.detectDocumentCorners(bmp)
-                                                        val warped = PerspectiveTransform.warp(bmp, quad, 3508)
+                                                        val warped = PerspectiveTransform.warp(bmp, quad, 2560)
                                                         val procFile = File(context.cacheDir, "batch_${UUID.randomUUID()}.jpg")
-                                                        FileOutputStream(procFile).use { warped.compress(Bitmap.CompressFormat.JPEG, 98, it) }
+                                                        try {
+                                                            FileOutputStream(procFile).use { warped.compress(Bitmap.CompressFormat.JPEG, 98, it) }
+                                                        } finally {
+                                                            if (warped !== bmp && !warped.isRecycled) warped.recycle()
+                                                        }
 
                                                         val page = DocumentPage(
                                                             id = UUID.randomUUID().toString(),
-                                                            pageNumber = capturedPages.size + 1,
+                                                            pageNumber = 1,
                                                             originalImagePath = photoFile.absolutePath,
                                                             processedImagePath = procFile.absolutePath,
                                                             cropQuad = quad,
-                                                            filterSettings = FilterSettings.defaultFor(prefs.defaultFilter)
+                                                            filterSettings = FilterSettings.defaultFor(capturedFilter)
                                                         )
-
-                                                        bmp.recycle()
-                                                        if (warped != bmp) warped.recycle()
 
                                                         scope.launch(Dispatchers.Main) {
                                                             isCapturing = false
-                                                            capturedPages.add(page)
+                                                            capturedPages.add(page.copy(pageNumber = capturedPages.size + 1))
                                                         }
                                                     }
 
@@ -1083,28 +1122,28 @@ fun ScannerScreen(
                                                             originalImagePath = photoFile.absolutePath,
                                                             processedImagePath = photoFile.absolutePath,
                                                             cropQuad = quad,
-                                                            filterSettings = FilterSettings.defaultFor(prefs.defaultFilter)
+                                                            filterSettings = FilterSettings.defaultFor(capturedFilter)
                                                         )
-
-                                                        bmp.recycle()
 
                                                         scope.launch(Dispatchers.Main) {
                                                             isCapturing = false
                                                             if (onProceedToCrop != null) {
                                                                 onProceedToCrop(page)
                                                             } else {
-                                                                capturedPages.add(page)
+                                                                capturedPages.add(page.copy(pageNumber = capturedPages.size + 1))
                                                                 onProceedToEditor(capturedPages.toList())
                                                             }
                                                         }
                                                     }
                                                 }
-                                            } catch (e: Exception) {
+                                            } catch (e: Throwable) {
                                                 e.printStackTrace()
                                                 scope.launch(Dispatchers.Main) {
                                                     isCapturing = false
-                                                    Toast.makeText(context, "Gagal memproses gambar: ${e.message}", Toast.LENGTH_SHORT).show()
+                                                    Toast.makeText(context, "Gagal memproses gambar: ${e.message ?: "Memori penuh"}", Toast.LENGTH_SHORT).show()
                                                 }
+                                            } finally {
+                                                if (!bmp.isRecycled) bmp.recycle()
                                             }
                                         } else {
                                             scope.launch(Dispatchers.Main) {

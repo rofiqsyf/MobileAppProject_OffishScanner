@@ -105,8 +105,9 @@ fun SignatureScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            signatureBitmap?.let { if (!it.isRecycled) it.recycle() }
-            pagePreviewBitmap?.let { if (!it.isRecycled) it.recycle() }
+            // Detach references only; avoid manual recycle() while RenderThread or PDF signer may still hold them
+            signatureBitmap = null
+            pagePreviewBitmap = null
         }
     }
 
@@ -133,9 +134,7 @@ fun SignatureScreen(
                 null
             }
         }
-        val old = pagePreviewBitmap
         pagePreviewBitmap = rendered
-        if (old != null && old !== rendered && !old.isRecycled) old.recycle()
     }
 
     val filePicker = rememberLauncherForActivityResult(
@@ -237,9 +236,7 @@ fun SignatureScreen(
             if (activeSig == null || activeSig.isRecycled) {
                 SignaturePad(
                     onSignatureSaved = { bmp ->
-                        val old = signatureBitmap
                         signatureBitmap = bmp
-                        if (old != null && old !== bmp && !old.isRecycled) old.recycle()
                     }
                 )
             } else {
@@ -259,9 +256,7 @@ fun SignatureScreen(
                             Text("Pratinjau Posisi Tanda Tangan", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                             OutlinedButton(
                                 onClick = {
-                                    val old = signatureBitmap
                                     signatureBitmap = null
-                                    if (old != null && !old.isRecycled) old.recycle()
                                 },
                                 enabled = !isProcessing
                             ) {

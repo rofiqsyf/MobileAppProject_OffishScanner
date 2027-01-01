@@ -124,6 +124,7 @@ fun PageEditorScreen(
     presetRepository: PresetRepository? = null,
     onNavigateBack: () -> Unit,
     onOpenCrop: ((DocumentPage) -> Unit)? = null,
+    onPagesChanged: ((List<DocumentPage>) -> Unit)? = null,
     onProceedToExport: (List<DocumentPage>) -> Unit
 ) {
     val context = LocalContext.current
@@ -195,14 +196,16 @@ fun PageEditorScreen(
         selectedPageIndex = toIdx
     }
 
-    // Gallery Picker running safely on Dispatchers.IO
+    // Gallery Picker running safely on Dispatchers.IO with double-tap & OOM protection
+    var isAddingPages by remember { mutableStateOf(false) }
     val addPageLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetMultipleContents()
     ) { uris: List<Uri> ->
-        if (uris.isNotEmpty()) {
+        if (uris.isNotEmpty() && !isAddingPages) {
+            isAddingPages = true
+            val baseNum = pages.size + 1
             scope.launch(Dispatchers.IO) {
                 val added = mutableListOf<DocumentPage>()
-                val baseNum = pages.size + 1
                 for ((idx, uri) in uris.withIndex()) {
                     try {
                         val tempFile = BitmapUtils.importUriToCacheFile(context, uri, 3508)
@@ -218,11 +221,12 @@ fun PageEditorScreen(
                                 )
                             )
                         }
-                    } catch (e: Exception) {
+                    } catch (e: Throwable) {
                         e.printStackTrace()
                     }
                 }
                 withContext(Dispatchers.Main) {
+                    isAddingPages = false
                     if (added.isNotEmpty()) {
                         pages.addAll(added)
                         selectedPageIndex = pages.lastIndex
@@ -244,16 +248,17 @@ fun PageEditorScreen(
             if (debounceMs > 0L) delay(debounceMs)
             withContext(Dispatchers.Main) { isProcessingFilter = true }
             try {
+                if (base.isRecycled) {
+                    withContext(Dispatchers.Main) { isProcessingFilter = false }
+                    return@launch
+                }
                 val filtered = ImageFilters.applyFilters(base, settings)
                 withContext(Dispatchers.Main) {
-                    val old = currentPreviewBitmap
+                    // Never manually recycle() Compose-bound bitmaps while RenderThread may still draw the last frame
                     currentPreviewBitmap = filtered
-                    if (old != null && old !== cachedBaseBitmap && old !== originalBitmap && old !== filtered && !old.isRecycled) {
-                        old.recycle()
-                    }
                     isProcessingFilter = false
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 e.printStackTrace()
                 withContext(Dispatchers.Main) {
                     isProcessingFilter = false
@@ -265,13 +270,9 @@ fun PageEditorScreen(
     DisposableEffect(Unit) {
         onDispose {
             filterJob?.cancel()
-            val p = currentPreviewBitmap
-            val b = cachedBaseBitmap
             currentPreviewBitmap = null
             cachedBaseBitmap = null
             originalBitmap = null
-            if (p != null && p !== b && !p.isRecycled) p.recycle()
-            if (b != null && !b.isRecycled) b.recycle()
         }
     }
 
@@ -281,43 +282,41 @@ fun PageEditorScreen(
         isProcessingFilter = true
         val loaded = withContext(Dispatchers.IO) {
             try {
-                val raw = BitmapUtils.decodeSampledBitmap(page.originalImagePath, 2048) ?: return@withContext null
+                val raw = BitmapUtils.decodeSampledBitmap(page.originalImagePath, 1920) ?: return@withContext null
                 val quad = page.cropQuad
                 val warped = if (quad != null) {
-                    val w = PerspectiveTransform.warp(raw, quad, 2048)
-                    if (w !== raw) raw.recycle()
+                    val w = PerspectiveTransform.warp(raw, quad, 1920)
+                    if (w !== raw && !raw.isRecycled) raw.recycle()
                     w
                 } else raw
 
                 val rotated = if (page.rotationDegrees % 360 != 0) {
                     val matrix = Matrix().apply { postRotate(page.rotationDegrees.toFloat()) }
                     val rot = Bitmap.createBitmap(warped, 0, 0, warped.width, warped.height, matrix, true)
-                    if (rot !== warped) warped.recycle()
+                    if (rot !== warped && !warped.isRecycled) warped.recycle()
                     rot
                 } else warped
 
                 val suggestion = HistogramAnalyzer.analyzeAndSuggest(rotated)
                 rotated to suggestion
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 e.printStackTrace()
-                null
+                try {
+                    val fallbackRaw = BitmapUtils.decodeSampledBitmap(page.originalImagePath, 1280) ?: return@withContext null
+                    fallbackRaw to HistogramAnalyzer.analyzeAndSuggest(fallbackRaw)
+                } catch (_: Throwable) {
+                    null
+                }
             }
         }
 
         if (loaded != null) {
             val (rotated, suggestion) = loaded
-            val oldBase = cachedBaseBitmap
-            val oldPreview = currentPreviewBitmap
+            // Detach cleanly without manual recycle() while Compose RenderThread may still draw the last frame
             cachedBaseBitmap = rotated
             originalBitmap = rotated
             smartSuggestion = suggestion.reason
             smartSuggestionType = suggestion.recommendedFilter
-            if (oldPreview != null && oldPreview !== oldBase && oldPreview !== rotated && !oldPreview.isRecycled) {
-                oldPreview.recycle()
-            }
-            if (oldBase != null && oldBase !== rotated && !oldBase.isRecycled) {
-                oldBase.recycle()
-            }
             applyCurrentFilter(page.filterSettings)
         } else {
             isProcessingFilter = false
@@ -325,24 +324,27 @@ fun PageEditorScreen(
         }
     }
 
-    // Prepare full resolution files for export when requested
+    // Prepare full resolution files for export using an immutable snapshot off the Main thread
     fun startExport() {
+        if (isExporting) return
         isExporting = true
+        val snapshot = pages.map { it.copy() }
         scope.launch(Dispatchers.IO) {
-            for (p in pages) {
+            val updated = snapshot.map { p ->
                 try {
-                    // Full resolution render for PDF/export (3508px = A4 300 DPI)
-                    val raw = BitmapUtils.decodeSampledBitmap(p.originalImagePath, 3508) ?: continue
-                    val warped = if (p.cropQuad != null) {
-                        val w = PerspectiveTransform.warp(raw, p.cropQuad!!, 3508)
-                        if (w != raw) raw.recycle()
+                    val raw = BitmapUtils.decodeSampledBitmap(p.originalImagePath, 3508)
+                        ?: return@map p
+                    val cropQ = p.cropQuad
+                    val warped = if (cropQ != null) {
+                        val w = PerspectiveTransform.warp(raw, cropQ, 3508)
+                        if (w !== raw && !raw.isRecycled) raw.recycle()
                         w
                     } else raw
 
                     val rotated = if (p.rotationDegrees != 0) {
                         val matrix = Matrix().apply { postRotate(p.rotationDegrees.toFloat()) }
                         val rot = Bitmap.createBitmap(warped, 0, 0, warped.width, warped.height, matrix, true)
-                        if (rot != warped) warped.recycle()
+                        if (rot !== warped && !warped.isRecycled) warped.recycle()
                         rot
                     } else warped
 
@@ -351,18 +353,18 @@ fun PageEditorScreen(
                     FileOutputStream(procFile).use { out ->
                         filtered.compress(Bitmap.CompressFormat.JPEG, 98, out)
                     }
-                    p.processedImagePath = procFile.absolutePath
-
-                    if (filtered != rotated) filtered.recycle()
-                    rotated.recycle()
-                } catch (e: Exception) {
+                    if (filtered !== rotated && !filtered.isRecycled) filtered.recycle()
+                    if (!rotated.isRecycled) rotated.recycle()
+                    p.copy(processedImagePath = procFile.absolutePath)
+                } catch (e: Throwable) {
                     e.printStackTrace()
+                    p
                 }
             }
 
             withContext(Dispatchers.Main) {
                 isExporting = false
-                onProceedToExport(pages.toList())
+                onProceedToExport(updated)
             }
         }
     }
@@ -467,9 +469,8 @@ fun PageEditorScreen(
                         }
                         DisposableEffect(pItem.id, thumbPath) {
                             onDispose {
-                                val old = thumbBmp
+                                // Detach reference only; never manually recycle() while RenderThread may still draw it
                                 thumbBmp = null
-                                if (old != null && !old.isRecycled) old.recycle()
                             }
                         }
 
@@ -645,7 +646,7 @@ fun PageEditorScreen(
             ) {
                 val displayBmp = if (isHoldingCompare) originalBitmap else currentPreviewBitmap
 
-                if (displayBmp != null) {
+                if (displayBmp != null && !displayBmp.isRecycled) {
                     Image(
                         bitmap = displayBmp.asImageBitmap(),
                         contentDescription = "Pratinjau Dokumen",
@@ -863,6 +864,7 @@ fun PageEditorScreen(
                             label = "Potong",
                             onClick = {
                                 if (onOpenCrop != null && activePage != null) {
+                                    onPagesChanged?.invoke(pages.toList())
                                     onOpenCrop(activePage)
                                 } else {
                                     showCropDialog = true
@@ -1098,7 +1100,7 @@ fun PageEditorScreen(
                 confirmButton = {
                     Button(
                         onClick = {
-                            if (pages.size > 1) {
+                            if (pages.size > 1 && selectedPageIndex in pages.indices) {
                                 pages.removeAt(selectedPageIndex)
                                 for (i in pages.indices) {
                                     pages[i] = pages[i].copy(pageNumber = i + 1)

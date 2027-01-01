@@ -324,4 +324,272 @@ class PdfToWordConverterTest {
             }
         }
     }
+
+    @Test
+    fun testRecursiveXyCutReadsTwoColumnPaperTopToBottomPerColumn() {
+        // Construct a 2-column academic page (pageWidth = 595pt, left col x=50..265, gutter x=265..330, right col x=330..545)
+        val lines = mutableListOf<ExtractedPdfLine>()
+        for (i in 0..4) {
+            val y = 760f - i * 18f
+            lines.add(ExtractedPdfLine("Left column sentence number ${i + 1}", x = 50f, y = y, fontSize = 10f, isBold = false, endX = 260f))
+            lines.add(ExtractedPdfLine("Right column sentence number ${i + 1}", x = 330f, y = y, fontSize = 10f, isBold = false, endX = 540f))
+        }
+
+        val blocks = PdfToWordConverter.buildBlocksFromNativeLines(lines = lines, pageWidthPt = 595f)
+        val allText = blocks.joinToString("\n") { blk ->
+            when (blk) {
+                is DocxPageBlock.Paragraph -> blk.text
+                is DocxPageBlock.Heading -> blk.text
+                else -> ""
+            }
+        }
+        val lastLeftIdx = allText.indexOf("Left column sentence number 5")
+        val firstRightIdx = allText.indexOf("Right column sentence number 1")
+        assertTrue("Expected Left col line 5 in output: $allText", lastLeftIdx >= 0)
+        assertTrue("Expected Right col line 1 in output: $allText", firstRightIdx >= 0)
+        assertTrue(
+            "Recursive XY-Cut must finish Left column before starting Right column: lastLeft=$lastLeftIdx, firstRight=$firstRightIdx",
+            lastLeftIdx < firstRightIdx
+        )
+    }
+
+    @Test
+    fun testDocxVertAlignSuperscriptAndSubscriptFollowEcma376Order() {
+        val blocks = listOf<DocxPageBlock>(
+            DocxPageBlock.Paragraph(
+                text = "E = mc2 + H2O",
+                runs = listOf(
+                    DocxRunSpec("E = mc", fontSizePt = 11f),
+                    DocxRunSpec("2", fontSizePt = 8f, isUnderline = true, vertAlign = "superscript"),
+                    DocxRunSpec(" + H", fontSizePt = 11f),
+                    DocxRunSpec("2", fontSizePt = 8f, vertAlign = "subscript"),
+                    DocxRunSpec("O", fontSizePt = 11f)
+                )
+            )
+        )
+        val docxBytes = PdfToWordConverter.buildDocxBytesFromPages(listOf(StructuredDocxPage(0, 595f, 842f, blocks)))
+        var docXml = ""
+        ZipInputStream(ByteArrayInputStream(docxBytes)).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                if (entry.name == "word/document.xml") docXml = String(zis.readBytes(), Charsets.UTF_8)
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+        assertTrue(docXml.contains("<w:vertAlign w:val=\"superscript\"/>"))
+        assertTrue(docXml.contains("<w:vertAlign w:val=\"subscript\"/>"))
+        Regex("<w:rPr>(.*?)</w:rPr>").findAll(docXml).forEach { m ->
+            val inner = m.groupValues[1]
+            val uIdx = inner.indexOf("<w:u ")
+            val vaIdx = inner.indexOf("<w:vertAlign")
+            if (uIdx >= 0 && vaIdx >= 0) {
+                assertTrue("ECMA-376 <w:rPr> requires <w:u> before <w:vertAlign>: $inner", uIdx < vaIdx)
+            }
+        }
+    }
+
+    @Test
+    fun testHybridServerUrlValidationAndNormalization() {
+        assertTrue(com.offish.app.data.repository.AppPreferences().hybridServerEnabled)
+        assertTrue(HybridServerConverter.isValidServerUrl("http://192.168.1.10:8080"))
+        assertTrue(HybridServerConverter.isValidServerUrl("https://offish.internal.example/"))
+        assertFalse(HybridServerConverter.isValidServerUrl(""))
+        assertFalse(HybridServerConverter.isValidServerUrl("ftp://invalid.host"))
+        assertFalse(HybridServerConverter.isValidServerUrl("not a url"))
+        assertEquals("http://192.168.1.10:8080", HybridServerConverter.normalizeBaseUrl("  http://192.168.1.10:8080///  "))
+        assertEquals("laporan___2027_résumé.docx", HybridServerConverter.sanitizeMultipartFilename("laporan\r\n\"2027/résumé.docx"))
+    }
+
+    @Test
+    fun testRecursiveXyCutNeverDropsSpanningBannerToken() {
+        val banner = PdfToWordConverter.BandToken(
+            text = "JUDUL UTAMA MELEWATI GUTTER KOLOM",
+            left = 60f, right = 520f, y = 780f, fontSize = 14f,
+            isBold = true, isItalic = false, isUnderline = false,
+            colorHex = null, fontName = "Calibri", runs = emptyList()
+        )
+        val bands = mutableListOf(listOf(banner))
+        for (i in 0..3) {
+            val y = 740f - i * 16f
+            bands.add(
+                listOf(
+                    PdfToWordConverter.BandToken("Kolom kiri baris panjang $i", 50f, 260f, y, 10f, false, false, false, null, "Calibri", emptyList()),
+                    PdfToWordConverter.BandToken("Kolom kanan baris panjang $i", 330f, 540f, y, 10f, false, false, false, null, "Calibri", emptyList())
+                )
+            )
+        }
+        val ordered = PdfToWordConverter.orderBandsWithRecursiveXyCut(bands, 595f)
+        val flattened = ordered.flatten().map { it.text }
+        assertTrue("Spanning banner must never be dropped!", flattened.contains("JUDUL UTAMA MELEWATI GUTTER KOLOM"))
+        assertEquals(9, flattened.size)
+    }
+
+    @Test
+    fun testPdfToWordPreservesRepeatingHeadersFootersDynamicPageFieldsAndRealMargins() {
+        val page1 = ExtractedPdfPage(
+            pageIndex = 0,
+            widthPt = 595f,
+            heightPt = 842f,
+            lines = listOf(
+                ExtractedPdfLine("PT OFFISH TEKNOLOGI INDONESIA", x = 72f, y = 800f, fontSize = 10f, isBold = true, endX = 280f),
+                ExtractedPdfLine("Isi Paragraf Halaman Pertama Dokumen Resmi.", x = 84f, y = 680f, fontSize = 11f, isBold = false, endX = 360f),
+                ExtractedPdfLine("Halaman 1 dari 2", x = 250f, y = 36f, fontSize = 9f, isBold = false, endX = 345f)
+            )
+        )
+        val page2 = ExtractedPdfPage(
+            pageIndex = 1,
+            widthPt = 595f,
+            heightPt = 842f,
+            lines = listOf(
+                ExtractedPdfLine("PT OFFISH TEKNOLOGI INDONESIA", x = 72f, y = 800f, fontSize = 10f, isBold = true, endX = 280f),
+                ExtractedPdfLine("Isi Paragraf Halaman Kedua Dokumen Resmi.", x = 84f, y = 680f, fontSize = 11f, isBold = false, endX = 350f),
+                ExtractedPdfLine("Halaman 2 dari 2", x = 250f, y = 36f, fontSize = 9f, isBold = false, endX = 345f)
+            )
+        )
+
+        val bundle = PdfToWordConverter.extractHeadersFootersAndMargins(listOf(page1, page2))
+        assertEquals(1, bundle.headerLines.size)
+        assertEquals("PT OFFISH TEKNOLOGI INDONESIA", bundle.headerLines[0].text)
+        assertEquals(1, bundle.footerLines.size)
+        assertTrue(bundle.footerLines[0].text.startsWith("Halaman"))
+        // Body must NOT duplicate extracted header/footer lines
+        assertEquals(1, bundle.bodyLinesByPage[0]?.size)
+        assertEquals(1, bundle.bodyLinesByPage[1]?.size)
+        // Real left margin ~84pt (= 1680 twips), NOT hardcoded 1080 twips
+        assertTrue("Expected real left margin ~1680 twips, got ${bundle.margins.leftTwips}", bundle.margins.leftTwips in 1550..1800)
+
+        val docxBytes = PdfToWordConverter.buildDocxBytesFromPages(
+            pages = listOf(
+                StructuredDocxPage(0, 595f, 842f, PdfToWordConverter.buildBlocksFromNativeLines(bundle.bodyLinesByPage[0]!!, 595f)),
+                StructuredDocxPage(1, 595f, 842f, PdfToWordConverter.buildBlocksFromNativeLines(bundle.bodyLinesByPage[1]!!, 595f))
+            ),
+            pageWidthPt = 595f,
+            pageHeightPt = 842f,
+            margins = bundle.margins,
+            headerLines = bundle.headerLines,
+            footerLines = bundle.footerLines
+        )
+
+        val entries = mutableMapOf<String, String>()
+        ZipInputStream(ByteArrayInputStream(docxBytes)).use { zis ->
+            var e = zis.nextEntry
+            while (e != null) {
+                entries[e.name] = String(zis.readBytes(), Charsets.UTF_8)
+                zis.closeEntry()
+                e = zis.nextEntry
+            }
+        }
+
+        assertNotNull("word/header1.xml must exist", entries["word/header1.xml"])
+        assertNotNull("word/footer1.xml must exist", entries["word/footer1.xml"])
+        assertTrue(entries["word/header1.xml"]!!.contains("PT OFFISH TEKNOLOGI INDONESIA"))
+        assertTrue(entries["word/footer1.xml"]!!.contains("""<w:fldSimple w:instr=" PAGE ">"""))
+        assertTrue(entries["word/footer1.xml"]!!.contains("""<w:fldSimple w:instr=" NUMPAGES ">"""))
+        assertTrue(entries["[Content_Types].xml"]!!.contains("/word/header1.xml"))
+        assertTrue(entries["[Content_Types].xml"]!!.contains("/word/footer1.xml"))
+        assertTrue(entries["word/_rels/document.xml.rels"]!!.contains("header1.xml"))
+        assertTrue(entries["word/_rels/document.xml.rels"]!!.contains("footer1.xml"))
+        assertTrue(entries["word/document.xml"]!!.contains("""<w:headerReference w:type="default" r:id="rIdHeader1"/>"""))
+        assertTrue(entries["word/document.xml"]!!.contains("""<w:footerReference w:type="default" r:id="rIdFooter1"/>"""))
+        assertTrue(entries["word/document.xml"]!!.contains("""w:left="${bundle.margins.leftTwips}""""))
+    }
+
+    @Test
+    fun testAcademicJournalJustifyApaThreeLineTableMultiLineHeaderAndCrossPageStitching() {
+        // Replicates real journal screenshot:
+        // - 3-line header down to y=700pt (83% of 842pt) + 2-line footer up to y=96pt
+        // - Multi-line justified paragraph (x=72..523) ending mid-sentence ("after the") on page 1
+        //   and continuing ("admission period were unavailable.") on page 2
+        // - APA 3-line horizontal-rule table (top, header-bottom, bottom rules, zero vertical rules)
+        //   with a 1-token wrapped continuation cell ("not yet admitted, or undecided")
+        val p1Lines = listOf(
+            ExtractedPdfLine("JURNAL SOSIOLOGI USK: P-ISSN: 2252-5254 | E-ISSN: 2722-6700", x = 120f, y = 784f, fontSize = 9.5f, isBold = false, endX = 475f),
+            ExtractedPdfLine("Media Pemikiran & Aplikasi DOI: 10.24815/jsu.v20i2.2549", x = 135f, y = 768f, fontSize = 9.5f, isBold = false, endX = 460f),
+            ExtractedPdfLine("Vol. 20, No. 2, Desember 2026 Hal. 201-217", x = 175f, y = 752f, fontSize = 9.5f, isBold = false, endX = 420f),
+            ExtractedPdfLine("Educational status at the time of the interview was provisional (Table 1). The primary group", x = 72f, y = 690f, fontSize = 11f, isBold = false, endX = 523f),
+            ExtractedPdfLine("comprised children recorded as not currently attending SMA/SMK/MA, not yet admitted to", x = 72f, y = 674f, fontSize = 11f, isBold = false, endX = 523f),
+            ExtractedPdfLine("actual enrollment. The timing of applications or admission and educational status after the", x = 72f, y = 658f, fontSize = 11f, isBold = false, endX = 521f),
+            ExtractedPdfLine("Ibnussurur et al: Barriers to Junior...", x = 210f, y = 64f, fontSize = 9f, isBold = true, endX = 385f),
+            ExtractedPdfLine("202", x = 288f, y = 46f, fontSize = 9.5f, isBold = false, endX = 307f)
+        )
+
+        val apaRules = listOf(
+            ExtractedPdfSegment(72f, 610f, 523f, 610f, 0.8f), // Top rule
+            ExtractedPdfSegment(72f, 586f, 523f, 586f, 0.6f), // Header bottom rule
+            ExtractedPdfSegment(72f, 510f, 523f, 510f, 0.8f)  // Table bottom rule
+        )
+
+        val p2Lines = listOf(
+            ExtractedPdfLine("JURNAL SOSIOLOGI USK: P-ISSN: 2252-5254 | E-ISSN: 2722-6700", x = 120f, y = 784f, fontSize = 9.5f, isBold = false, endX = 475f),
+            ExtractedPdfLine("Media Pemikiran & Aplikasi DOI: 10.24815/jsu.v20i2.2549", x = 135f, y = 768f, fontSize = 9.5f, isBold = false, endX = 460f),
+            ExtractedPdfLine("Vol. 20, No. 2, Desember 2026 Hal. 201-217", x = 175f, y = 752f, fontSize = 9.5f, isBold = false, endX = 420f),
+            ExtractedPdfLine("admission period were unavailable. Comparison cases were used to compare motivations.", x = 72f, y = 690f, fontSize = 11f, isBold = false, endX = 485f),
+            ExtractedPdfLine("Table 1: Aggregated Provisional Educational Status at the Time of the Interview", x = 72f, y = 626f, fontSize = 11f, isBold = false, endX = 460f),
+            // APA Table header & rows inside y = 510..610
+            ExtractedPdfLine("No", x = 78f, y = 594f, fontSize = 10f, isBold = true, endX = 96f),
+            ExtractedPdfLine("Provisional status at interview", x = 120f, y = 594f, fontSize = 10f, isBold = true, endX = 310f),
+            ExtractedPdfLine("Number", x = 355f, y = 594f, fontSize = 10f, isBold = true, endX = 405f),
+            ExtractedPdfLine("Analytical group", x = 430f, y = 594f, fontSize = 10f, isBold = true, endX = 518f),
+            ExtractedPdfLine("1", x = 78f, y = 570f, fontSize = 10f, isBold = false, endX = 88f),
+            ExtractedPdfLine("Not currently attending SMA/SMK/MA,", x = 120f, y = 570f, fontSize = 10f, isBold = false, endX = 325f),
+            ExtractedPdfLine("40", x = 365f, y = 570f, fontSize = 10f, isBold = false, endX = 382f),
+            ExtractedPdfLine("Primary", x = 430f, y = 570f, fontSize = 10f, isBold = false, endX = 478f),
+            // Wrapped 1-token continuation line inside column 2!
+            ExtractedPdfLine("not yet admitted, or undecided", x = 120f, y = 554f, fontSize = 10f, isBold = false, endX = 285f),
+            ExtractedPdfLine("2", x = 78f, y = 530f, fontSize = 10f, isBold = false, endX = 88f),
+            ExtractedPdfLine("Other reported pathways", x = 120f, y = 530f, fontSize = 10f, isBold = false, endX = 265f),
+            ExtractedPdfLine("5", x = 365f, y = 530f, fontSize = 10f, isBold = false, endX = 375f),
+            ExtractedPdfLine("Comparison", x = 430f, y = 530f, fontSize = 10f, isBold = false, endX = 496f),
+            ExtractedPdfLine("Ibnussurur et al: Barriers to Junior...", x = 210f, y = 64f, fontSize = 9f, isBold = true, endX = 385f),
+            ExtractedPdfLine("203", x = 288f, y = 46f, fontSize = 9.5f, isBold = false, endX = 307f)
+        )
+
+        val hf = PdfToWordConverter.extractHeadersFootersAndMargins(
+            listOf(
+                ExtractedPdfPage(0, 595f, 842f, p1Lines),
+                ExtractedPdfPage(1, 595f, 842f, p2Lines, vectorLines = apaRules)
+            )
+        )
+        // All 3 journal header lines + both footer lines extracted cleanly out of body
+        assertEquals(3, hf.headerLines.size)
+        assertEquals(2, hf.footerLines.size)
+
+        val b1 = PdfToWordConverter.buildBlocksFromNativeLines(hf.bodyLinesByPage[0]!!, 595f)
+        val b2 = PdfToWordConverter.buildBlocksFromNativeLines(hf.bodyLinesByPage[1]!!, 595f, vectorLines = apaRules)
+
+        // Paragraph 1 must be JUSTIFIED ("both"), NEVER "center"!
+        val p1Para = b1.filterIsInstance<DocxPageBlock.Paragraph>().first()
+        assertEquals("both", p1Para.alignment)
+
+        // APA Table 1 must be reconstructed as a real 4-column Table (NOT centered paragraphs!), folding the wrapped continuation cell!
+        val apaTable = b2.filterIsInstance<DocxPageBlock.Table>().firstOrNull()
+        assertNotNull("Expected APA 3-line table to be reconstructed as DocxPageBlock.Table", apaTable)
+        assertTrue(apaTable!!.apaHorizontalOnly)
+        assertEquals(3, apaTable.rows.size) // Header + Row 1 (with folded continuation!) + Row 2
+        assertTrue(
+            "Wrapped continuation line must fold into Col 1 of Row 1, got: ${apaTable.rows[1][1]}",
+            apaTable.rows[1][1].contains("not yet admitted, or undecided")
+        )
+
+        val docxBytes = PdfToWordConverter.buildDocxBytesFromPages(
+            pages = listOf(StructuredDocxPage(0, 595f, 842f, b1), StructuredDocxPage(1, 595f, 842f, b2)),
+            margins = hf.margins,
+            headerLines = hf.headerLines,
+            footerLines = hf.footerLines
+        )
+        var docXml = ""
+        ZipInputStream(ByteArrayInputStream(docxBytes)).use { zis ->
+            var e = zis.nextEntry
+            while (e != null) {
+                if (e.name == "word/document.xml") docXml = String(zis.readBytes(), Charsets.UTF_8)
+                zis.closeEntry()
+                e = zis.nextEntry
+            }
+        }
+        // Cross-page sentence stitched seamlessly with NO artificial hard page break
+        assertTrue(docXml.contains("after the admission period were unavailable."))
+        assertFalse("Continuous text pages must not inject hard <w:br w:type=\"page\"/> spillover breaks", docXml.contains("<w:br w:type=\"page\"/>"))
+        assertTrue("Justified paragraph must emit <w:jc w:val=\"both\"/>", docXml.contains("<w:jc w:val=\"both\"/>"))
+    }
 }

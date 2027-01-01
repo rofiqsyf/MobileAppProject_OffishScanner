@@ -51,13 +51,21 @@ object PdfCompressor {
 
         val maxAttempts = if (targetBytes != null) 3 else 1
         var bestTempFile: File? = null
+        val createdTemps = mutableListOf<File>()
+        val isInPlace = try {
+            inputFile.canonicalFile == outputFile.canonicalFile
+        } catch (_: Exception) {
+            inputFile.absolutePath == outputFile.absolutePath
+        }
 
         try {
             for (attempt in 0 until maxAttempts) {
-                val attemptFile = if (attempt == 0 && maxAttempts == 1) {
+                val attemptFile = if (attempt == 0 && maxAttempts == 1 && !isInPlace) {
                     outputFile
                 } else {
-                    File(outputFile.parentFile ?: inputFile.parentFile, ".cmp_try_${attempt}_${outputFile.name}")
+                    File(outputFile.parentFile ?: inputFile.parentFile, ".cmp_try_${attempt}_${System.nanoTime()}.pdf").also {
+                        createdTemps.add(it)
+                    }
                 }
 
                 renderDirectCompressedPdf(
@@ -65,7 +73,7 @@ object PdfCompressor {
                     destFile = attemptFile,
                     scaleFactor = scale,
                     jpegQuality = quality,
-                    onProgress = if (attempt == 0) onProgress else null
+                    onProgress = onProgress
                 )
 
                 val attemptSize = attemptFile.length()
@@ -96,10 +104,14 @@ object PdfCompressor {
             } else {
                 // Original PDF is already optimal (smaller than rasterized re-compression) -> preserve original lossless!
                 if (winner != null && winner != outputFile) winner.delete()
-                inputFile.copyTo(outputFile, overwrite = true)
+                if (!isInPlace) {
+                    inputFile.copyTo(outputFile, overwrite = true)
+                }
             }
         } finally {
-            bestTempFile?.takeIf { it != outputFile && it.exists() }?.delete()
+            for (tmp in createdTemps) {
+                try { if (tmp != outputFile && tmp.exists()) tmp.delete() } catch (_: Throwable) { }
+            }
         }
 
         val finalSize = outputFile.length()
@@ -129,11 +141,11 @@ object PdfCompressor {
                         val origW = page.width.coerceAtLeast(1)
                         val origH = page.height.coerceAtLeast(1)
 
-                        // Uniform aspect-ratio preserving scale capped at 2000px longest edge
-                        val baseDpiScale = (165f / 72f) * scaleFactor
-                        val uniformScale = minOf(baseDpiScale, 2000f / maxOf(origW, origH).toFloat()).coerceAtLeast(0.25f)
-                        val renderW = (origW * uniformScale).roundToInt().coerceAtLeast(64)
-                        val renderH = (origH * uniformScale).roundToInt().coerceAtLeast(64)
+                        // Uniform aspect-ratio preserving scale strictly capped at 2000px longest edge
+                        val baseDpiScale = ((165f / 72f) * scaleFactor).coerceAtLeast(0.25f)
+                        val uniformScale = minOf(baseDpiScale, 2000f / maxOf(origW, origH).toFloat())
+                        val renderW = (origW * uniformScale).roundToInt().coerceIn(64, 2000)
+                        val renderH = (origH * uniformScale).roundToInt().coerceIn(64, 2000)
 
                         val renderBmp = Bitmap.createBitmap(renderW, renderH, Bitmap.Config.ARGB_8888)
                         try {

@@ -33,7 +33,8 @@ internal data class DocxRunSpec(
     val isUnderline: Boolean = false,
     val fontSizePt: Float = 11f,
     val fontName: String = "Calibri",
-    val colorHex: String? = null
+    val colorHex: String? = null,
+    val vertAlign: String? = null // null | "superscript" | "subscript"
 )
 
 internal data class DocxTableCellSpec(
@@ -74,7 +75,8 @@ internal sealed class DocxPageBlock {
         val rows: List<List<String>>,
         val styledCells: List<List<DocxTableCellSpec>> = rows.map { r -> r.map { DocxTableCellSpec(it) } },
         val colWidthsTwips: List<Int> = emptyList(),
-        val hasVisibleBorders: Boolean = true
+        val hasVisibleBorders: Boolean = true,
+        val apaHorizontalOnly: Boolean = false
     ) : DocxPageBlock()
 
     data class InlineImage(
@@ -91,11 +93,29 @@ internal sealed class DocxPageBlock {
     ) : DocxPageBlock()
 }
 
+internal data class DocxPageMargins(
+    val topTwips: Int = 1080,
+    val rightTwips: Int = 1080,
+    val bottomTwips: Int = 1080,
+    val leftTwips: Int = 1080,
+    val headerTwips: Int = 540,
+    val footerTwips: Int = 540
+)
+
 internal data class StructuredDocxPage(
     val pageIndex: Int,
     val widthPt: Float,
     val heightPt: Float,
     val blocks: List<DocxPageBlock>
+)
+
+internal data class ExtractedHeaderFooterBundle(
+    val headerLines: List<ExtractedPdfLine> = emptyList(),
+    val footerLines: List<ExtractedPdfLine> = emptyList(),
+    val bodyLinesByPage: Map<Int, List<ExtractedPdfLine>> = emptyMap(),
+    val margins: DocxPageMargins = DocxPageMargins(),
+    val pageWidthPt: Float = 595f,
+    val pageHeightPt: Float = 842f
 )
 
 object PdfToWordConverter {
@@ -136,6 +156,7 @@ object PdfToWordConverter {
             emptyList()
         }
 
+        val hfBundle = extractHeadersFootersAndMargins(nativePages)
         val structuredPages = mutableListOf<StructuredDocxPage>()
         var ocrUsed = false
         var embeddedImagePages = 0
@@ -150,6 +171,7 @@ object PdfToWordConverter {
 
                     for (i in 0 until totalPages) {
                         val nativePage = nativePages.getOrNull(i)
+                        val bodyLinesForPage = hfBundle.bodyLinesByPage[i] ?: nativePage?.lines.orEmpty()
                         val nativeTextLen = nativePage?.lines?.sumOf { it.text.length } ?: 0
                         val nativePrintableRatio = if (nativeTextLen > 0) {
                             val totalChars = nativePage!!.lines.sumOf { line -> line.text.count { !it.isWhitespace() } }
@@ -161,7 +183,7 @@ object PdfToWordConverter {
 
                         if (nativePage != null && nativeTextLen >= 6 && nativePrintableRatio >= 0.50f) {
                             val blocks = buildBlocksFromNativeLines(
-                                lines = nativePage.lines,
+                                lines = bodyLinesForPage,
                                 pageWidthPt = nativePage.widthPt,
                                 vectorLines = nativePage.vectorLines,
                                 filledRects = nativePage.filledRects,
@@ -210,7 +232,11 @@ object PdfToWordConverter {
 
                             if (ocrLines.isNotEmpty()) {
                                 ocrUsed = true
-                                val blocks = buildBlocksFromOcrLines(ocrLines, bitmap.width.toFloat(), pw.toFloat())
+                                val blocks = buildBlocksFromOcrPageWithAi(
+                                    pageBitmap = bitmap,
+                                    ocrLines = ocrLines,
+                                    pdfPageWidthPt = pw.toFloat()
+                                )
                                 structuredPages.add(
                                     StructuredDocxPage(
                                         pageIndex = i,
@@ -262,7 +288,10 @@ object PdfToWordConverter {
         val docxBytes = buildDocxBytesFromPages(
             pages = structuredPages,
             pageWidthPt = firstPage.widthPt,
-            pageHeightPt = firstPage.heightPt
+            pageHeightPt = firstPage.heightPt,
+            margins = hfBundle.margins,
+            headerLines = hfBundle.headerLines,
+            footerLines = hfBundle.footerLines
         )
 
         outputDocxFile.parentFile?.mkdirs()
@@ -365,6 +394,197 @@ object PdfToWordConverter {
         )
     }
 
+    /**
+     * Stage 2 AI-enhanced scanned page reconstruction:
+     * Runs on-device PP-DocLayout-S to detect table regions, crops each table and runs SLANet_plus
+     * to recover merged cells (`gridSpan` + `vMerge`) even on borderless/scanned tables, then
+     * interleaves AI-reconstructed tables with OCR prose blocks in exact vertical reading order.
+     * Falls back seamlessly to heuristic `buildBlocksFromOcrLines` if models are unavailable.
+     */
+    private fun buildBlocksFromOcrPageWithAi(
+        pageBitmap: Bitmap,
+        ocrLines: List<OcrLineBox>,
+        pdfPageWidthPt: Float
+    ): List<DocxPageBlock> {
+        val printablePt = (pdfPageWidthPt - 108f).coerceAtLeast(240f)
+        val tableRegions = try {
+            OnnxLayoutAndTableEngine.detectLayoutRegions(pageBitmap, scoreThreshold = 0.42f)
+                .filter { it.label == "table" }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+
+        if (tableRegions.isEmpty()) {
+            return buildBlocksFromOcrLines(ocrLines, pageBitmap.width.toFloat(), pdfPageWidthPt)
+        }
+
+        val consumed = HashSet<OcrLineBox>()
+        val positionedTables = mutableListOf<Pair<Float, DocxPageBlock.Table>>()
+
+        for (region in tableRegions) {
+            val l = region.rectPx.left.toInt().coerceIn(0, pageBitmap.width - 1)
+            val t = region.rectPx.top.toInt().coerceIn(0, pageBitmap.height - 1)
+            val r = region.rectPx.right.toInt().coerceIn(l + 1, pageBitmap.width)
+            val b = region.rectPx.bottom.toInt().coerceIn(t + 1, pageBitmap.height)
+            val cw = r - l
+            val ch = b - t
+            if (cw < 32 || ch < 32) continue
+
+            val crop = try {
+                Bitmap.createBitmap(pageBitmap, l, t, cw, ch)
+            } catch (_: Throwable) {
+                null
+            } ?: continue
+
+            val aiTable = try {
+                OnnxLayoutAndTableEngine.recognizeTableWithSlanet(
+                    tableCrop = crop,
+                    cropLeftPx = l.toFloat(),
+                    cropTopPx = t.toFloat(),
+                    cropWidthPx = cw.toFloat(),
+                    cropHeightPx = ch.toFloat(),
+                    ocrLines = ocrLines,
+                    pageBitmapWidth = pageBitmap.width.toFloat(),
+                    printablePt = printablePt
+                )
+            } catch (_: Throwable) {
+                null
+            } finally {
+                if (crop !== pageBitmap && !crop.isRecycled) crop.recycle()
+            }
+
+            if (aiTable != null) {
+                positionedTables.add(region.rectPx.top to aiTable)
+                for (line in ocrLines) {
+                    val cx = (line.left + line.right) * 0.5f
+                    val cy = (line.top + line.bottom) * 0.5f
+                    if (cx in (l - 6f)..(r + 6f) && cy in (t - 6f)..(b + 6f)) {
+                        consumed.add(line)
+                    }
+                }
+            }
+        }
+
+        if (positionedTables.isEmpty()) {
+            return buildBlocksFromOcrLines(ocrLines, pageBitmap.width.toFloat(), pdfPageWidthPt)
+        }
+
+        val sortedTables = positionedTables.sortedBy { it.first }
+        val remaining = ocrLines.filterNot { it in consumed }.sortedBy { it.top }
+        val mergedBlocks = mutableListOf<DocxPageBlock>()
+
+        var prevCutY = Float.NEGATIVE_INFINITY
+        for ((tableTopY, tableBlock) in sortedTables) {
+            val slice = remaining.filter { it.top >= prevCutY && it.top < tableTopY }
+            if (slice.isNotEmpty()) {
+                mergedBlocks.addAll(buildBlocksFromOcrLines(slice, pageBitmap.width.toFloat(), pdfPageWidthPt))
+            }
+            mergedBlocks.add(tableBlock)
+            prevCutY = tableTopY
+        }
+        val tail = remaining.filter { it.top >= prevCutY }
+        if (tail.isNotEmpty()) {
+            mergedBlocks.addAll(buildBlocksFromOcrLines(tail, pageBitmap.width.toFloat(), pdfPageWidthPt))
+        }
+        return mergedBlocks
+    }
+
+    /**
+     * Recursive XY-Cut multi-column ordering (adapted from pdf2docx / Meunier XY-Cut):
+     * Detects clear vertical whitespace gutters separating genuine 2-column or 3-column prose
+     * blocks (academic papers, newsletters, brochures) and orders each column top-to-bottom
+     * so reading flow never interleaves across columns.
+     */
+    internal fun orderBandsWithRecursiveXyCut(
+        bands: List<List<BandToken>>,
+        coordinateWidth: Float,
+        depth: Int = 0,
+        regionMinX: Float = 0f,
+        regionMaxX: Float = coordinateWidth
+    ): List<List<BandToken>> {
+        val regionWidth = (regionMaxX - regionMinX).coerceAtLeast(1f)
+        if (depth >= 3 || bands.size < 4 || regionWidth < 160f) return bands
+
+        // Avoid breaking table rows (>= 3 cells aligned on the same horizontal band)
+        if (bands.count { it.size >= 3 } >= 2) return bands
+
+        // Skip bands that already span > 92% of region width
+        val midBands = bands.filter { b ->
+            val w = b.maxOf { it.right } - b.minOf { it.left }
+            w < regionWidth * 0.92f
+        }
+        if (midBands.size < 4) return bands
+
+        // Build horizontal X-projection histogram anchored to [regionMinX..regionMaxX]
+        val bins = 120
+        val binW = regionWidth / bins
+        val occupancy = IntArray(bins)
+        for (band in bands) {
+            for (tok in band) {
+                val b1 = ((tok.left - regionMinX) / binW).toInt().coerceIn(0, bins - 1)
+                val b2 = ((tok.right - regionMinX) / binW).toInt().coerceIn(b1, bins - 1)
+                for (i in b1..b2) occupancy[i]++
+            }
+        }
+
+        // Look for an interior vertical gutter (empty X bins) between 28% and 72% of region width
+        val searchStart = (bins * 0.28f).toInt()
+        val searchEnd = (bins * 0.72f).toInt()
+        var bestGutterStart = -1
+        var bestGutterLen = 0
+        var curStart = -1
+        for (i in searchStart..searchEnd) {
+            if (occupancy[i] == 0) {
+                if (curStart < 0) curStart = i
+                val len = i - curStart + 1
+                if (len > bestGutterLen) {
+                    bestGutterLen = len
+                    bestGutterStart = curStart
+                }
+            } else {
+                curStart = -1
+            }
+        }
+
+        val gutterWidthPt = bestGutterLen * binW
+        if (bestGutterStart < 0 || gutterWidthPt < max(16f, regionWidth * 0.03f)) {
+            return bands
+        }
+
+        val splitX = regionMinX + (bestGutterStart + bestGutterLen * 0.5f) * binW
+        val leftBands = mutableListOf<List<BandToken>>()
+        val rightBands = mutableListOf<List<BandToken>>()
+
+        for (band in bands) {
+            val leftToks = mutableListOf<BandToken>()
+            val rightToks = mutableListOf<BandToken>()
+            for (tok in band) {
+                when {
+                    tok.right <= splitX -> leftToks.add(tok)
+                    tok.left >= splitX -> rightToks.add(tok)
+                    else -> return bands // Token spans across the gutter -> never drop or duplicate it
+                }
+            }
+            if (leftToks.isNotEmpty()) leftBands.add(leftToks)
+            if (rightToks.isNotEmpty()) rightBands.add(rightToks)
+        }
+
+        // Only treat as genuine multi-column layout if both sides hold substantial prose blocks
+        val leftProse = leftBands.count { b -> b.sumOf { it.text.length } >= 12 }
+        val rightProse = rightBands.count { b -> b.sumOf { it.text.length } >= 12 }
+        if (leftProse < 3 || rightProse < 3) return bands
+
+        // Avoid breaking key-value form pairs (short left labels aligned with short right values on identical Y)
+        val sameRowCount = bands.count { b -> b.any { it.right <= splitX } && b.any { it.left >= splitX } }
+        val avgLeftLen = leftBands.map { b -> b.sumOf { it.text.length } }.average()
+        if (sameRowCount >= min(leftBands.size, rightBands.size) * 0.7 && avgLeftLen < 22.0) {
+            return bands
+        }
+
+        return orderBandsWithRecursiveXyCut(leftBands, coordinateWidth, depth + 1, regionMinX, splitX) +
+            orderBandsWithRecursiveXyCut(rightBands, coordinateWidth, depth + 1, splitX, regionMaxX)
+    }
+
     private fun buildBlocksFromOcrLines(
         lines: List<OcrLineBox>,
         pageBitmapWidth: Float,
@@ -415,7 +635,7 @@ object PdfToWordConverter {
         )
     }
 
-    private data class BandToken(
+    internal data class BandToken(
         val text: String,
         val left: Float,
         val right: Float,
@@ -442,10 +662,23 @@ object PdfToWordConverter {
         val pendingTableBands = mutableListOf<List<BandToken>>()
         val pendingParaText = StringBuilder()
         val pendingParaRuns = mutableListOf<DocxRunSpec>()
+        val pendingParaLineExtents = mutableListOf<Pair<Float, Float>>() // (left, right) per line
         var pendingParaBold = false
         var pendingParaItalic = false
         var pendingParaFont = "Calibri"
         var pendingParaSize = bodyFontSize
+
+        // Measure actual body left & right edges on this page for accurate justify vs center vs left detection
+        val singleBands = bands.filter { it.size == 1 }
+        val sortedLeftsAll = (if (singleBands.isNotEmpty()) singleBands else bands).map { b -> b.minOf { it.left } }.sorted()
+        val sortedRightsAll = (if (singleBands.isNotEmpty()) singleBands else bands).map { b -> b.maxOf { it.right } }.sorted()
+        val bodyLeftEdge = if (sortedLeftsAll.isNotEmpty()) {
+            sortedLeftsAll[(sortedLeftsAll.size * 0.15f).toInt().coerceIn(0, sortedLeftsAll.lastIndex)]
+        } else 54f
+        val bodyRightEdge = if (sortedRightsAll.isNotEmpty()) {
+            sortedRightsAll[(sortedRightsAll.size * 0.85f).toInt().coerceIn(0, sortedRightsAll.lastIndex)]
+        } else (coordinateWidth - 54f)
+        val usableBodyWidth = (bodyRightEdge - bodyLeftEdge).coerceAtLeast(140f)
 
         val horizRules = vectorLines.filter { it.isHorizontal }
         val vertRules = vectorLines.filter { it.isVertical }
@@ -453,14 +686,59 @@ object PdfToWordConverter {
         // Pre-discover closed vector lattice bounding boxes on this page (Tabula Lattice regions)
         val latticeRegions = discoverLatticeBoxes(horizRules, vertRules)
 
+        // Discover academic APA / 3-line horizontal-rule table zones (top rule + header rule + bottom rule, no vertical lines)
+        data class ApaTableZone(val minY: Float, val maxY: Float, val minX: Float, val maxX: Float)
+        val apaZones: List<ApaTableZone> = run {
+            val wideHoriz = horizRules
+                .filter { hr ->
+                    (hr.maxX - hr.minX) >= coordinateWidth * 0.42f &&
+                        latticeRegions.none { box -> hr.minY in (box.minY - 4f)..(box.maxY + 4f) }
+                }
+                .sortedByDescending { it.minY }
+            if (wideHoriz.size < 2) emptyList()
+            else {
+                val zones = mutableListOf<ApaTableZone>()
+                var i = 0
+                while (i < wideHoriz.size) {
+                    val topHr = wideHoriz[i]
+                    var botHr = topHr
+                    var j = i + 1
+                    while (j < wideHoriz.size) {
+                        val cand = wideHoriz[j]
+                        if (abs(cand.minX - topHr.minX) <= 22f && abs(cand.maxX - topHr.maxX) <= 22f &&
+                            (topHr.minY - cand.minY) <= 520f
+                        ) {
+                            botHr = cand
+                            j++
+                        } else break
+                    }
+                    if (botHr !== topHr && (topHr.minY - botHr.minY) >= 24f) {
+                        val insideBands = bands.filter { b -> b.first().y in (botHr.minY - 4f)..(topHr.minY + 5f) }
+                        if (insideBands.count { it.size >= 2 } >= 2) {
+                            zones.add(ApaTableZone(botHr.minY, topHr.minY, min(topHr.minX, botHr.minX), max(topHr.maxX, botHr.maxX)))
+                            i = j
+                            continue
+                        }
+                    }
+                    i++
+                }
+                zones
+            }
+        }
+
+        fun findContainingApaZone(band: List<BandToken>): ApaTableZone? {
+            val y = band.first().y
+            return apaZones.firstOrNull { z -> y in (z.minY - 4f)..(z.maxY + 5f) }
+        }
+
         var imgCursor = 0
         fun emitImagesAbove(currentY: Float) {
             while (imgCursor < inlineImages.size && inlineImages[imgCursor].y >= currentY) {
                 val img = inlineImages[imgCursor++]
                 val midX = img.x + img.widthPt * 0.5f
                 val align = when {
-                    abs(midX - coordinateWidth * 0.5f) <= coordinateWidth * 0.14f -> "center"
-                    img.x > coordinateWidth * 0.55f -> "right"
+                    abs(midX - coordinateWidth * 0.5f) <= coordinateWidth * 0.10f -> "center"
+                    img.x > coordinateWidth * 0.58f -> "right"
                     else -> "left"
                 }
                 blocks.add(
@@ -500,30 +778,44 @@ object PdfToWordConverter {
             return horizRules.any { hr ->
                 (hr.maxX - hr.minX) >= coordinateWidth * 0.45f &&
                     hr.minY <= y && (y - hr.minY) <= band.first().fontSize * 1.45f &&
-                    latticeRegions.none { y in (it.minY - 4f)..(it.maxY + 4f) }
+                    latticeRegions.none { y in (it.minY - 4f)..(it.maxY + 4f) } &&
+                    apaZones.none { y in (it.minY - 4f)..(it.maxY + 4f) }
             }
+        }
+
+        fun inferParagraphAlignment(extents: List<Pair<Float, Float>>): String {
+            if (extents.size < 2 || usableBodyWidth < 180f) return "left"
+            val nonFinal = extents.dropLast(1)
+            val rightFlushCount = nonFinal.count { (l, r) ->
+                l <= bodyLeftEdge + 36f && r >= bodyRightEdge - 16f && (r - l) >= usableBodyWidth * 0.78f
+            }
+            return if (rightFlushCount >= max(1, (nonFinal.size * 0.6f).roundToInt())) "both" else "left"
         }
 
         fun flushPara(withRule: Boolean = false) {
             if (pendingParaText.isNotEmpty()) {
+                val paraAlign = inferParagraphAlignment(pendingParaLineExtents)
                 blocks.add(
                     DocxPageBlock.Paragraph(
                         text = pendingParaText.toString().trim(),
+                        alignment = paraAlign,
                         isBold = pendingParaBold,
                         isItalic = pendingParaItalic,
                         fontSizePt = pendingParaSize,
                         fontName = pendingParaFont,
                         hasBottomRule = withRule,
-                        runs = pendingParaRuns.toList()
+                        runs = coalesceIdenticalRuns(pendingParaRuns)
                     )
                 )
                 pendingParaText.setLength(0)
                 pendingParaRuns.clear()
+                pendingParaLineExtents.clear()
                 pendingParaBold = false
                 pendingParaItalic = false
             }
         }
 
+        var activeApaZone: ApaTableZone? = null
         fun flushStreamTable() {
             if (pendingTableBands.isEmpty()) return
             blocks.add(
@@ -533,13 +825,21 @@ object PdfToWordConverter {
                     printablePt = printablePt,
                     horizRules = horizRules,
                     vertRules = vertRules,
-                    filledRects = filledRects
+                    filledRects = filledRects,
+                    isApaZone = activeApaZone != null
                 )
             )
             pendingTableBands.clear()
+            activeApaZone = null
         }
 
-        for (band in bands) {
+        val orderedBands = if (latticeRegions.isEmpty() && apaZones.isEmpty()) {
+            orderBandsWithRecursiveXyCut(bands, coordinateWidth)
+        } else {
+            bands
+        }
+
+        for (band in orderedBands) {
             val bandY = band.first().y
             val bandLattice = findContainingLattice(band)
 
@@ -560,6 +860,22 @@ object PdfToWordConverter {
                 continue
             }
 
+            val bandApa = findContainingApaZone(band)
+            if (bandApa != null) {
+                if (activeApaZone != null && activeApaZone !== bandApa) {
+                    flushStreamTable()
+                }
+                flushPara()
+                if (pendingTableBands.isEmpty()) {
+                    emitImagesAbove(bandApa.maxY)
+                }
+                activeApaZone = bandApa
+                pendingTableBands.add(band)
+                continue
+            } else if (activeApaZone != null) {
+                flushStreamTable()
+            }
+
             if (band.size >= 2) {
                 flushPara()
                 if (pendingTableBands.isEmpty()) {
@@ -578,9 +894,20 @@ object PdfToWordConverter {
 
             val hasDividerBelow = hasHorizontalRuleJustBelow(band)
             val isHeadingSize = tok.fontSize >= bodyFontSize * 1.24f
-            val midX = (tok.left + tok.right) * 0.5f
-            val isCentered = abs(midX - coordinateWidth * 0.5f) <= coordinateWidth * 0.12f &&
-                tok.left > coordinateWidth * 0.16f && txt.length < 75
+
+            // Strict symmetric centering: BOTH left and right insets from the actual body margins must be substantial & equal!
+            val leftInset = tok.left - bodyLeftEdge
+            val rightInset = bodyRightEdge - tok.right
+            val minCenterInset = max(24f, usableBodyWidth * 0.065f)
+            val maxSymmetryDiff = max(16f, usableBodyWidth * 0.045f)
+            val isCentered = leftInset >= minCenterInset &&
+                rightInset >= minCenterInset &&
+                abs(leftInset - rightInset) <= maxSymmetryDiff &&
+                txt.length < 90
+
+            val isRightAligned = leftInset >= usableBodyWidth * 0.45f &&
+                abs(rightInset) <= 18f && txt.length < 70
+
             val isBulletOrNum = txt.startsWith("•") || txt.startsWith("-") ||
                 txt.matches(Regex("^\\d+[.)]\\s+.*")) || txt.matches(Regex("^[a-zA-Z][.)]\\s+.*"))
 
@@ -600,12 +927,12 @@ object PdfToWordConverter {
                 continue
             }
 
-            if (isCentered) {
+            if (isCentered || isRightAligned) {
                 flushPara()
                 blocks.add(
                     DocxPageBlock.Paragraph(
                         text = txt,
-                        alignment = "center",
+                        alignment = if (isCentered) "center" else "right",
                         isBold = tok.isBold,
                         isItalic = tok.isItalic,
                         fontSizePt = tok.fontSize,
@@ -636,24 +963,30 @@ object PdfToWordConverter {
             if (pendingParaText.isEmpty()) {
                 pendingParaText.append(txt)
                 pendingParaRuns.addAll(tok.runs)
+                pendingParaLineExtents.add(tok.left to tok.right)
                 pendingParaBold = tok.isBold
                 pendingParaItalic = tok.isItalic
                 pendingParaFont = tok.fontName
                 pendingParaSize = tok.fontSize
             } else {
+                val prevLineRight = pendingParaLineExtents.lastOrNull()?.second ?: bodyRightEdge
+                val prevLineShort = prevLineRight < bodyRightEdge - usableBodyWidth * 0.16f
+                val isFirstLineIndent = tok.left - bodyLeftEdge >= 14f && pendingParaLineExtents.last().first <= bodyLeftEdge + 8f
                 val lastChar = pendingParaText.last()
-                val endsSentence = lastChar == '.' || lastChar == '?' || lastChar == '!' || lastChar == ':'
+                val endsSentence = (lastChar == '.' || lastChar == '?' || lastChar == '!' || lastChar == ':') && prevLineShort
                 val fontJump = abs(pendingParaSize - tok.fontSize) > 1.2f
-                if (endsSentence || fontJump) {
+                if (endsSentence || isFirstLineIndent || fontJump) {
                     flushPara()
                     pendingParaText.append(txt)
                     pendingParaRuns.addAll(tok.runs)
+                    pendingParaLineExtents.add(tok.left to tok.right)
                     pendingParaBold = tok.isBold
                     pendingParaItalic = tok.isItalic
                     pendingParaFont = tok.fontName
                     pendingParaSize = tok.fontSize
                 } else {
                     pendingParaText.append(' ').append(txt)
+                    pendingParaLineExtents.add(tok.left to tok.right)
                     if (tok.runs.isNotEmpty()) {
                         val firstRun = tok.runs.first()
                         pendingParaRuns.add(firstRun.copy(text = " ${firstRun.text}"))
@@ -939,7 +1272,8 @@ object PdfToWordConverter {
         printablePt: Float,
         horizRules: List<ExtractedPdfSegment>,
         vertRules: List<ExtractedPdfSegment>,
-        filledRects: List<ExtractedPdfFilledRect>
+        filledRects: List<ExtractedPdfFilledRect>,
+        isApaZone: Boolean = false
     ): DocxPageBlock.Table {
         val minTableY = tableBands.minOf { b -> b.minOf { it.y } } - 18f
         val maxTableY = tableBands.maxOf { b -> b.maxOf { it.y } } + 24f
@@ -998,8 +1332,8 @@ object PdfToWordConverter {
             }?.fillHex
         }
 
-        val plainRows = mutableListOf<List<String>>()
-        val styledRows = mutableListOf<List<DocxTableCellSpec>>()
+        val plainRows = mutableListOf<MutableList<String>>()
+        val styledRows = mutableListOf<MutableList<DocxTableCellSpec>>()
 
         for ((rIdx, band) in tableBands.withIndex()) {
             val buckets = Array(colCount) { mutableListOf<BandToken>() }
@@ -1022,6 +1356,30 @@ object PdfToWordConverter {
                         }
                     }
                     buckets[bestCol].add(tok)
+                }
+            }
+
+            // Fold 1-column wrapped cell continuation lines cleanly into their matching cell in the previous row!
+            val nonEmptyCols = buckets.indices.filter { buckets[it].isNotEmpty() }
+            if (isApaZone && rIdx > 0 && nonEmptyCols.size == 1 && colCount >= 2 && plainRows.isNotEmpty()) {
+                val targetCol = nonEmptyCols.first()
+                val prevPlain = plainRows.last()
+                val prevStyled = styledRows.last()
+                if (prevPlain[targetCol].isNotEmpty()) {
+                    val addText = buckets[targetCol].joinToString(" ") { it.text.trim() }.trim()
+                    val mergedText = "${prevPlain[targetCol]} $addText".trim()
+                    prevPlain[targetCol] = mergedText
+                    val oldSpec = prevStyled[targetCol]
+                    val extraRuns = buckets[targetCol].flatMapIndexed { idx, tok ->
+                        if (idx == 0 && tok.runs.isNotEmpty()) {
+                            listOf(tok.runs.first().copy(text = " ${tok.runs.first().text}")) + tok.runs.drop(1)
+                        } else tok.runs
+                    }
+                    prevStyled[targetCol] = oldSpec.copy(
+                        text = mergedText,
+                        runs = if (oldSpec.runs.isNotEmpty()) oldSpec.runs + extraRuns else emptyList()
+                    )
+                    continue
                 }
             }
 
@@ -1073,13 +1431,15 @@ object PdfToWordConverter {
             tableBands.all { row -> row.all { it.text.length > 36 } } ||
                 tableBands.count { row -> row.first().text.contains(":") || row.getOrNull(1)?.text?.startsWith(":") == true } >= (tableBands.size + 1) / 2
             )
-        val showBorders = hasVectorGrid || (tableBands.size >= 2 && !looksLikeTwoColumnProseOrForm)
+        val showBorders = hasVectorGrid || isApaZone || (tableBands.size >= 2 && !looksLikeTwoColumnProseOrForm)
+        val useApaHorizontalOnly = isApaZone && tableVertX.size < 2
 
         return DocxPageBlock.Table(
             rows = plainRows,
             styledCells = styledRows,
             colWidthsTwips = colWidthsTwips,
-            hasVisibleBorders = showBorders
+            hasVisibleBorders = showBorders,
+            apaHorizontalOnly = useApaHorizontalOnly
         )
     }
 
@@ -1090,16 +1450,174 @@ object PdfToWordConverter {
         return if (sorted.size % 2 == 0) (sorted[mid - 1] + sorted[mid]) / 2f else sorted[mid]
     }
 
+    // ==================== HEADER / FOOTER & MARGIN DETECTION ====================
+
+    internal fun extractHeadersFootersAndMargins(
+        pages: List<ExtractedPdfPage>
+    ): ExtractedHeaderFooterBundle {
+        val validPages = pages.filter { it.lines.isNotEmpty() }
+        if (validPages.isEmpty()) return ExtractedHeaderFooterBundle()
+
+        val refPage = validPages.first()
+        val pw = refPage.widthPt.coerceAtLeast(100f)
+        val ph = refPage.heightPt.coerceAtLeast(100f)
+
+        // Normalize digits so "Halaman 1 dari 4" and "Halaman 2 dari 4" match as repeating footer
+        fun normalizeKey(text: String): String =
+            text.trim().lowercase().replace(Regex("\\d+"), "#").replace(Regex("\\s+"), " ")
+
+        val pageNumRx = Regex(
+            """^(halaman|page|hal\.?)\s*\d+(\s*(dari|of|/)\s*\d+)?$|^\d+\s*/\s*\d+$|^-\s*\d+\s*-$""",
+            RegexOption.IGNORE_CASE
+        )
+
+        val headerBandMinY = if (validPages.size >= 2) ph * 0.79f else ph * 0.87f
+        val footerBandMaxY = if (validPages.size >= 2) ph * 0.17f else ph * 0.13f
+
+        val topKeyCounts = HashMap<String, MutableList<ExtractedPdfLine>>()
+        val botKeyCounts = HashMap<String, MutableList<ExtractedPdfLine>>()
+
+        for (p in validPages) {
+            val seenTop = HashSet<String>()
+            val seenBot = HashSet<String>()
+            for (line in p.lines) {
+                val key = normalizeKey(line.text)
+                if (key.isEmpty()) continue
+                if (line.y >= headerBandMinY && seenTop.add(key)) {
+                    topKeyCounts.getOrPut(key) { mutableListOf() }.add(line)
+                }
+                if (line.y <= footerBandMaxY && seenBot.add(key)) {
+                    botKeyCounts.getOrPut(key) { mutableListOf() }.add(line)
+                }
+            }
+        }
+
+        val headerKeys = HashSet<String>()
+        val footerKeys = HashSet<String>()
+        if (validPages.size >= 2) {
+            for ((k, list) in topKeyCounts) {
+                if (list.size >= 2) headerKeys.add(k)
+            }
+            for ((k, list) in botKeyCounts) {
+                if (list.size >= 2 || list.any { pageNumRx.matches(it.text.trim()) }) {
+                    footerKeys.add(k)
+                }
+            }
+        } else {
+            // Single-page PDF: detect isolated header/footer bands clearly separated from body or page-number lines
+            val sortedLines = refPage.lines.sortedByDescending { it.y }
+            val topCands = sortedLines.filter { it.y >= ph * 0.90f }
+            val belowTop = sortedLines.firstOrNull { it.y < ph * 0.90f }
+            if (topCands.isNotEmpty() && belowTop != null &&
+                (topCands.minOf { it.y } - belowTop.y) >= 28f
+            ) {
+                for (tc in topCands) headerKeys.add(normalizeKey(tc.text))
+            }
+            val botCands = sortedLines.filter { it.y <= ph * 0.11f }
+            val aboveBot = sortedLines.lastOrNull { it.y > ph * 0.11f }
+            for (bc in botCands) {
+                val isPageNum = pageNumRx.matches(bc.text.trim())
+                val isIsolated = aboveBot != null && (aboveBot.y - bc.y) >= 28f
+                if (isPageNum || isIsolated) {
+                    footerKeys.add(normalizeKey(bc.text))
+                }
+            }
+        }
+
+        val headerLines = mutableListOf<ExtractedPdfLine>()
+        val footerLines = mutableListOf<ExtractedPdfLine>()
+        val bodyByPage = HashMap<Int, List<ExtractedPdfLine>>()
+
+        val bodyLefts = mutableListOf<Float>()
+        val bodyRights = mutableListOf<Float>()
+        val bodyTops = mutableListOf<Float>()
+        val bodyBots = mutableListOf<Float>()
+        val hdrTops = mutableListOf<Float>()
+        val hdrBots = mutableListOf<Float>()
+        val ftrTops = mutableListOf<Float>()
+        val ftrBots = mutableListOf<Float>()
+
+        val addedHdrKeys = HashSet<String>()
+        val addedFtrKeys = HashSet<String>()
+
+        for (p in validPages) {
+            val bodyOut = mutableListOf<ExtractedPdfLine>()
+            for (line in p.lines) {
+                val k = normalizeKey(line.text)
+                when {
+                    line.y >= headerBandMinY && k in headerKeys -> {
+                        hdrTops.add(line.y + line.fontSize)
+                        hdrBots.add(line.y)
+                        if (addedHdrKeys.add(k)) headerLines.add(line)
+                    }
+                    line.y <= footerBandMaxY && k in footerKeys -> {
+                        ftrTops.add(line.y + line.fontSize)
+                        ftrBots.add(line.y)
+                        if (addedFtrKeys.add(k)) footerLines.add(line)
+                    }
+                    else -> {
+                        bodyOut.add(line)
+                        bodyLefts.add(line.x)
+                        bodyRights.add(max(line.endX, line.x + line.text.length * line.fontSize * 0.45f))
+                        bodyTops.add(line.y + line.fontSize)
+                        bodyBots.add(line.y)
+                    }
+                }
+            }
+            bodyByPage[p.pageIndex] = bodyOut
+        }
+
+        // Measure actual document margins in points from content bounds + guarantee 14pt clearance from header/footer!
+        val leftPt = (bodyLefts.minOrNull() ?: 54f).coerceIn(28f, 126f)
+        val rightPt = (pw - (bodyRights.maxOrNull() ?: (pw - 54f))).coerceIn(28f, 126f)
+        val rawTopPt = (ph - (bodyTops.maxOrNull() ?: (ph - 56f))).coerceIn(36f, 150f)
+        val rawBottomPt = (bodyBots.minOrNull() ?: 56f).coerceIn(36f, 150f)
+        val minTopForHeader = if (hdrBots.isNotEmpty()) (ph - hdrBots.minOrNull()!! + 14f) else 36f
+        val minBotForFooter = if (ftrTops.isNotEmpty()) (ftrTops.maxOrNull()!! + 14f) else 36f
+        val topPt = max(rawTopPt, minTopForHeader).coerceIn(36f, 165f)
+        val bottomPt = max(rawBottomPt, minBotForFooter).coerceIn(36f, 165f)
+
+        val headerDistPt = if (hdrTops.isNotEmpty()) {
+            (ph - hdrTops.maxOrNull()!!).coerceIn(16f, (topPt - 16f).coerceAtLeast(18f))
+        } else 28f
+        val footerDistPt = if (ftrBots.isNotEmpty()) {
+            ftrBots.minOrNull()!!.coerceIn(16f, (bottomPt - 16f).coerceAtLeast(18f))
+        } else 28f
+
+        val margins = DocxPageMargins(
+            topTwips = (topPt * 20f).roundToInt(),
+            rightTwips = (rightPt * 20f).roundToInt(),
+            bottomTwips = (bottomPt * 20f).roundToInt(),
+            leftTwips = (leftPt * 20f).roundToInt(),
+            headerTwips = (headerDistPt * 20f).roundToInt(),
+            footerTwips = (footerDistPt * 20f).roundToInt()
+        )
+
+        return ExtractedHeaderFooterBundle(
+            headerLines = headerLines.sortedByDescending { it.y },
+            footerLines = footerLines.sortedByDescending { it.y },
+            bodyLinesByPage = bodyByPage,
+            margins = margins,
+            pageWidthPt = pw,
+            pageHeightPt = ph
+        )
+    }
+
     // ==================== OPENXML .DOCX PACKAGE BUILDER ====================
 
     internal fun buildDocxBytesFromPages(
         pages: List<StructuredDocxPage>,
         pageWidthPt: Float = 595f,
-        pageHeightPt: Float = 842f
+        pageHeightPt: Float = 842f,
+        margins: DocxPageMargins = DocxPageMargins(),
+        headerLines: List<ExtractedPdfLine> = emptyList(),
+        footerLines: List<ExtractedPdfLine> = emptyList()
     ): ByteArray {
         val baos = ByteArrayOutputStream()
         val mediaEntries = mutableListOf<Pair<String, ByteArray>>()
         val imageRelMappings = mutableListOf<Pair<String, String>>()
+        val hasHeader = headerLines.isNotEmpty()
+        val hasFooter = footerLines.isNotEmpty()
 
         var imgCounter = 0
         val relIdsByBlock = IdentityHashMapWrapper()
@@ -1129,7 +1647,7 @@ object PdfToWordConverter {
 
         ZipOutputStream(baos).use { zos ->
             zos.putNextEntry(ZipEntry("[Content_Types].xml"))
-            zos.write(CONTENT_TYPES_XML.toByteArray(Charsets.UTF_8))
+            zos.write(buildContentTypesXml(hasHeader, hasFooter).toByteArray(Charsets.UTF_8))
             zos.closeEntry()
 
             zos.putNextEntry(ZipEntry("_rels/.rels"))
@@ -1137,12 +1655,24 @@ object PdfToWordConverter {
             zos.closeEntry()
 
             zos.putNextEntry(ZipEntry("word/_rels/document.xml.rels"))
-            zos.write(buildWordRelsXml(imageRelMappings).toByteArray(Charsets.UTF_8))
+            zos.write(buildWordRelsXml(imageRelMappings, hasHeader, hasFooter).toByteArray(Charsets.UTF_8))
             zos.closeEntry()
 
             zos.putNextEntry(ZipEntry("word/styles.xml"))
             zos.write(STYLES_XML.toByteArray(Charsets.UTF_8))
             zos.closeEntry()
+
+            if (hasHeader) {
+                zos.putNextEntry(ZipEntry("word/header1.xml"))
+                zos.write(buildHeaderFooterXml("hdr", headerLines, pageWidthPt).toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+
+            if (hasFooter) {
+                zos.putNextEntry(ZipEntry("word/footer1.xml"))
+                zos.write(buildHeaderFooterXml("ftr", footerLines, pageWidthPt).toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
 
             for ((path, bytes) in mediaEntries) {
                 zos.putNextEntry(ZipEntry(path))
@@ -1150,12 +1680,137 @@ object PdfToWordConverter {
                 zos.closeEntry()
             }
 
-            val docXml = buildDocumentXml(pages, pageWidthPt, pageHeightPt, relIdsByBlock)
+            val docXml = buildDocumentXml(
+                pages = pages,
+                pageWidthPt = pageWidthPt,
+                pageHeightPt = pageHeightPt,
+                relIdsByBlock = relIdsByBlock,
+                margins = margins,
+                hasHeader = hasHeader,
+                hasFooter = hasFooter
+            )
             zos.putNextEntry(ZipEntry("word/document.xml"))
             zos.write(docXml.toByteArray(Charsets.UTF_8))
             zos.closeEntry()
         }
         return baos.toByteArray()
+    }
+
+    private fun buildContentTypesXml(hasHeader: Boolean, hasFooter: Boolean): String {
+        val sb = StringBuilder()
+        sb.append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""").append('\n')
+        sb.append("""<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">""").append('\n')
+        sb.append("""  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>""").append('\n')
+        sb.append("""  <Default Extension="xml" ContentType="application/xml"/>""").append('\n')
+        sb.append("""  <Default Extension="jpg" ContentType="image/jpeg"/>""").append('\n')
+        sb.append("""  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>""").append('\n')
+        sb.append("""  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>""").append('\n')
+        if (hasHeader) {
+            sb.append("""  <Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>""").append('\n')
+        }
+        if (hasFooter) {
+            sb.append("""  <Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>""").append('\n')
+        }
+        sb.append("</Types>")
+        return sb.toString()
+    }
+
+    private fun buildHeaderFooterXml(
+        rootTag: String, // "hdr" or "ftr"
+        lines: List<ExtractedPdfLine>,
+        pageWidthPt: Float
+    ): String {
+        val sb = StringBuilder()
+        sb.append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""").append('\n')
+        sb.append("""<w:$rootTag xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">""").append('\n')
+
+        val groupedRows = mutableListOf<MutableList<ExtractedPdfLine>>()
+        for (line in lines.sortedWith(compareByDescending<ExtractedPdfLine> { it.y }.thenBy { it.x })) {
+            val prev = groupedRows.lastOrNull()
+            if (prev != null && abs(prev.first().y - line.y) <= (line.fontSize * 0.65f).coerceAtLeast(3.5f)) {
+                prev.add(line)
+            } else {
+                groupedRows.add(mutableListOf(line))
+            }
+        }
+
+        val pageOfRx = Regex("""^(Halaman|Page|Hal\.?)\s+\d+\s+(dari|of|/)\s+\d+$""", RegexOption.IGNORE_CASE)
+        val standalonePageNumRx = Regex("""^\d{1,4}$""")
+        for ((rowIdx, row) in groupedRows.withIndex()) {
+            val sortedRow = row.sortedBy { it.x }
+            val joinedText = sortedRow.joinToString("   ") { it.text.trim() }.trim()
+            val rowLeft = sortedRow.first().x
+            val rowRight = sortedRow.last().endX
+            val leftInset = rowLeft
+            val rightInset = (pageWidthPt - rowRight).coerceAtLeast(0f)
+            val align = when {
+                leftInset >= 60f && rightInset >= 60f && abs(leftInset - rightInset) <= 36f -> "center"
+                rowLeft > pageWidthPt * 0.60f -> "right"
+                else -> "left"
+            }
+            val isLastHdrRow = rootTag == "hdr" && rowIdx == groupedRows.lastIndex
+            val isFirstFtrRow = rootTag == "ftr" && rowIdx == 0
+            sb.append("  <w:p><w:pPr>")
+            if (isLastHdrRow) {
+                sb.append("""<w:pBdr><w:bottom w:val="single" w:sz="4" w:space="4" w:color="CBD5E1"/></w:pBdr><w:spacing w:after="80"/>""")
+            } else if (isFirstFtrRow) {
+                sb.append("""<w:pBdr><w:top w:val="single" w:sz="4" w:space="4" w:color="CBD5E1"/></w:pBdr><w:spacing w:before="80" w:after="20"/>""")
+            } else {
+                sb.append("""<w:spacing w:after="20"/>""")
+            }
+            if (align != "left") {
+                sb.append("""<w:jc w:val="$align"/>""")
+            }
+            sb.append("</w:pPr>")
+
+            val match = pageOfRx.matchEntire(joinedText)
+            if (rootTag == "ftr" && match != null) {
+                val labelWord = match.groupValues[1]
+                val sepWord = match.groupValues[2]
+                appendRunXml(sb, DocxRunSpec("$labelWord ", fontSizePt = sortedRow.first().fontSize.coerceIn(8f, 11f), colorHex = "64748B"))
+                sb.append("""<w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple>""")
+                appendRunXml(sb, DocxRunSpec(" $sepWord ", fontSizePt = sortedRow.first().fontSize.coerceIn(8f, 11f), colorHex = "64748B"))
+                sb.append("""<w:fldSimple w:instr=" NUMPAGES "><w:r><w:t>1</w:t></w:r></w:fldSimple>""")
+            } else if (rootTag == "ftr" && standalonePageNumRx.matches(joinedText)) {
+                sb.append("""<w:fldSimple w:instr=" PAGE "><w:r><w:rPr><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>""").append(escapeXml(joinedText)).append("""</w:t></w:r></w:fldSimple>""")
+            } else {
+                for ((idx, item) in sortedRow.withIndex()) {
+                    val prefix = if (idx > 0) "   " else ""
+                    if (item.runs.isNotEmpty()) {
+                        for ((ri, r) in item.runs.withIndex()) {
+                            appendRunXml(
+                                sb,
+                                DocxRunSpec(
+                                    text = if (ri == 0) prefix + r.text else r.text,
+                                    isBold = r.isBold,
+                                    isItalic = r.isItalic,
+                                    isUnderline = r.isUnderline,
+                                    fontSizePt = r.fontSize.coerceIn(7.5f, 14f),
+                                    fontName = r.fontName ?: item.fontName ?: "Calibri",
+                                    colorHex = r.colorHex
+                                )
+                            )
+                        }
+                    } else {
+                        appendRunXml(
+                            sb,
+                            DocxRunSpec(
+                                text = prefix + item.text,
+                                isBold = item.isBold,
+                                isItalic = item.isItalic,
+                                isUnderline = item.isUnderline,
+                                fontSizePt = item.fontSize.coerceIn(7.5f, 14f),
+                                fontName = item.fontName ?: "Calibri",
+                                colorHex = item.colorHex
+                            )
+                        )
+                    }
+                }
+            }
+            sb.append("</w:p>\n")
+        }
+        sb.append("</w:$rootTag>")
+        return sb.toString()
     }
 
     private class IdentityHashMapWrapper {
@@ -1166,11 +1821,21 @@ object PdfToWordConverter {
         fun get(key: Any): String? = map[key]
     }
 
-    private fun buildWordRelsXml(imageRels: List<Pair<String, String>>): String {
+    private fun buildWordRelsXml(
+        imageRels: List<Pair<String, String>>,
+        hasHeader: Boolean = false,
+        hasFooter: Boolean = false
+    ): String {
         val sb = StringBuilder()
         sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n")
         sb.append("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n")
         sb.append("  <Relationship Id=\"rIdStyles\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>\n")
+        if (hasHeader) {
+            sb.append("  <Relationship Id=\"rIdHeader1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/header\" Target=\"header1.xml\"/>\n")
+        }
+        if (hasFooter) {
+            sb.append("  <Relationship Id=\"rIdFooter1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer\" Target=\"footer1.xml\"/>\n")
+        }
         for ((rId, target) in imageRels) {
             sb.append("  <Relationship Id=\"").append(rId)
                 .append("\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"")
@@ -1183,7 +1848,7 @@ object PdfToWordConverter {
     private fun appendRunXml(sb: StringBuilder, run: DocxRunSpec) {
         val szHalfPt = (run.fontSizePt * 2f).roundToInt().coerceIn(12, 96)
         val fontEsc = escapeXml(run.fontName)
-        // Strict ECMA-376 EG_RPrBase sequence: rFonts -> b/bCs -> i/iCs -> color -> sz/szCs -> u
+        // Strict ECMA-376 EG_RPrBase sequence: rFonts -> b/bCs -> i/iCs -> color -> sz/szCs -> u -> vertAlign
         sb.append("<w:r><w:rPr>")
         sb.append("<w:rFonts w:ascii=\"").append(fontEsc).append("\" w:hAnsi=\"").append(fontEsc).append("\"/>")
         if (run.isBold) sb.append("<w:b/><w:bCs/>")
@@ -1193,6 +1858,9 @@ object PdfToWordConverter {
         }
         sb.append("<w:sz w:val=\"").append(szHalfPt).append("\"/><w:szCs w:val=\"").append(szHalfPt).append("\"/>")
         if (run.isUnderline) sb.append("<w:u w:val=\"single\"/>")
+        if (run.vertAlign == "superscript" || run.vertAlign == "subscript") {
+            sb.append("<w:vertAlign w:val=\"").append(run.vertAlign).append("\"/>")
+        }
         sb.append("</w:rPr>")
         sb.append("<w:t xml:space=\"preserve\">").append(escapeXml(run.text)).append("</w:t></w:r>")
     }
@@ -1236,7 +1904,10 @@ object PdfToWordConverter {
         pages: List<StructuredDocxPage>,
         pageWidthPt: Float,
         pageHeightPt: Float,
-        relIdsByBlock: IdentityHashMapWrapper
+        relIdsByBlock: IdentityHashMapWrapper,
+        margins: DocxPageMargins = DocxPageMargins(),
+        hasHeader: Boolean = false,
+        hasFooter: Boolean = false
     ): String {
         val pgWTwips = (pageWidthPt * 20f).toInt().coerceIn(7200, 24000)
         val pgHTwips = (pageHeightPt * 20f).toInt().coerceIn(9600, 32000)
@@ -1253,14 +1924,22 @@ object PdfToWordConverter {
         )
         sb.append("  <w:body>\n")
 
+        // Stitch continuous prose across PDF page boundaries and avoid artificial hard page breaks
+        // that cause 80%-blank spillover pages when Word's line metrics wrap slightly differently!
+        val normalizedPages = stitchContinuousProseAcrossPages(pages)
+
         var docPrId = 1
-        for ((pIdx, page) in pages.withIndex()) {
-            if (pIdx > 0) {
+        for ((pIdx, page) in normalizedPages.withIndex()) {
+            val prevIsImagePage = pIdx > 0 && normalizedPages[pIdx - 1].blocks.any { it is DocxPageBlock.PageImage }
+            val currIsImagePage = page.blocks.any { it is DocxPageBlock.PageImage }
+            if (pIdx > 0 && (prevIsImagePage || currIsImagePage)) {
                 sb.append("    <w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>\n")
             }
 
             if (page.blocks.isEmpty()) {
-                sb.append("    <w:p><w:r><w:t></w:t></w:r></w:p>\n")
+                if (normalizedPages.size == 1) {
+                    sb.append("    <w:p><w:r><w:t></w:t></w:r></w:p>\n")
+                }
                 continue
             }
 
@@ -1300,7 +1979,7 @@ object PdfToWordConverter {
                         if (blk.hasBottomRule) {
                             sb.append("<w:pBdr><w:bottom w:val=\"single\" w:sz=\"8\" w:space=\"4\" w:color=\"334155\"/></w:pBdr>")
                         }
-                        sb.append("<w:spacing w:after=\"100\"/>")
+                        sb.append("<w:spacing w:after=\"60\"/>")
                         if (blk.alignment != "left") {
                             sb.append("<w:jc w:val=\"").append(blk.alignment).append("\"/>")
                         }
@@ -1336,21 +2015,23 @@ object PdfToWordConverter {
                             List(logicalColCount) { defaultColTwips }
                         }
                         val totalTableTwips = colTwipsList.sum().coerceAtLeast(1200)
-                        val bdrVal = if (blk.hasVisibleBorders) "single" else "none"
+                        val topBottomVal = if (blk.hasVisibleBorders) "single" else "none"
+                        val vertVal = if (blk.hasVisibleBorders && !blk.apaHorizontalOnly) "single" else "none"
+                        val insideHVal = if (blk.hasVisibleBorders && !blk.apaHorizontalOnly) "single" else "none"
 
                         sb.append("    <w:tbl>\n")
                         sb.append("      <w:tblPr>\n")
-                        if (blk.hasVisibleBorders) {
+                        if (blk.hasVisibleBorders && !blk.apaHorizontalOnly) {
                             sb.append("        <w:tblStyle w:val=\"TableGrid\"/>\n")
                         }
                         sb.append("        <w:tblW w:w=\"").append(totalTableTwips).append("\" w:type=\"dxa\"/>\n")
                         sb.append("        <w:tblBorders>\n")
-                        sb.append("          <w:top w:val=\"").append(bdrVal).append("\" w:sz=\"4\" w:color=\"334155\"/>\n")
-                        sb.append("          <w:left w:val=\"").append(bdrVal).append("\" w:sz=\"4\" w:color=\"334155\"/>\n")
-                        sb.append("          <w:bottom w:val=\"").append(bdrVal).append("\" w:sz=\"4\" w:color=\"334155\"/>\n")
-                        sb.append("          <w:right w:val=\"").append(bdrVal).append("\" w:sz=\"4\" w:color=\"334155\"/>\n")
-                        sb.append("          <w:insideH w:val=\"").append(bdrVal).append("\" w:sz=\"4\" w:color=\"94A3B8\"/>\n")
-                        sb.append("          <w:insideV w:val=\"").append(bdrVal).append("\" w:sz=\"4\" w:color=\"94A3B8\"/>\n")
+                        sb.append("          <w:top w:val=\"").append(topBottomVal).append("\" w:sz=\"").append(if (blk.apaHorizontalOnly) "8" else "4").append("\" w:color=\"334155\"/>\n")
+                        sb.append("          <w:left w:val=\"").append(vertVal).append("\" w:sz=\"4\" w:color=\"334155\"/>\n")
+                        sb.append("          <w:bottom w:val=\"").append(topBottomVal).append("\" w:sz=\"").append(if (blk.apaHorizontalOnly) "8" else "4").append("\" w:color=\"334155\"/>\n")
+                        sb.append("          <w:right w:val=\"").append(vertVal).append("\" w:sz=\"4\" w:color=\"334155\"/>\n")
+                        sb.append("          <w:insideH w:val=\"").append(insideHVal).append("\" w:sz=\"4\" w:color=\"94A3B8\"/>\n")
+                        sb.append("          <w:insideV w:val=\"").append(vertVal).append("\" w:sz=\"4\" w:color=\"94A3B8\"/>\n")
                         sb.append("        </w:tblBorders>\n")
                         sb.append("      </w:tblPr>\n")
                         sb.append("      <w:tblGrid>\n")
@@ -1376,6 +2057,9 @@ object PdfToWordConverter {
                                 when (cell.vMerge) {
                                     "restart" -> sb.append("<w:vMerge w:val=\"restart\"/>")
                                     "continue" -> sb.append("<w:vMerge/>")
+                                }
+                                if (blk.apaHorizontalOnly && rIdx == 0) {
+                                    sb.append("<w:tcBorders><w:bottom w:val=\"single\" w:sz=\"6\" w:color=\"334155\"/></w:tcBorders>")
                                 }
                                 if (!cell.fillHex.isNullOrBlank()) {
                                     sb.append("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"").append(escapeXml(cell.fillHex)).append("\"/>")
@@ -1452,15 +2136,97 @@ object PdfToWordConverter {
         }
 
         sb.append("    <w:sectPr>\n")
+        if (hasHeader) {
+            sb.append("      <w:headerReference w:type=\"default\" r:id=\"rIdHeader1\"/>\n")
+        }
+        if (hasFooter) {
+            sb.append("      <w:footerReference w:type=\"default\" r:id=\"rIdFooter1\"/>\n")
+        }
         sb.append("      <w:pgSz w:w=\"").append(pgWTwips).append("\" w:h=\"").append(pgHTwips).append("\"/>\n")
-        sb.append("      <w:pgMar w:top=\"").append(DOCX_PAGE_MARGIN_DXA)
-            .append("\" w:right=\"").append(DOCX_PAGE_MARGIN_DXA)
-            .append("\" w:bottom=\"").append(DOCX_PAGE_MARGIN_DXA)
-            .append("\" w:left=\"").append(DOCX_PAGE_MARGIN_DXA).append("\"/>\n")
+        sb.append("      <w:pgMar w:top=\"").append(margins.topTwips)
+            .append("\" w:right=\"").append(margins.rightTwips)
+            .append("\" w:bottom=\"").append(margins.bottomTwips)
+            .append("\" w:left=\"").append(margins.leftTwips)
+            .append("\" w:header=\"").append(margins.headerTwips)
+            .append("\" w:footer=\"").append(margins.footerTwips)
+            .append("\" w:gutter=\"0\"/>\n")
         sb.append("    </w:sectPr>\n")
         sb.append("  </w:body>\n")
         sb.append("</w:document>")
         return sb.toString()
+    }
+
+    private fun stitchContinuousProseAcrossPages(pages: List<StructuredDocxPage>): List<StructuredDocxPage> {
+        if (pages.size < 2) return pages
+        val mutableBlocksByPage = pages.map { it.blocks.toMutableList() }
+        val terminalChars = setOf('.', '?', '!', ':', '”', '"', ')', ']')
+
+        for (i in 0 until mutableBlocksByPage.lastIndex) {
+            val curBlocks = mutableBlocksByPage[i]
+            val nextBlocks = mutableBlocksByPage[i + 1]
+            if (curBlocks.isEmpty() || nextBlocks.isEmpty()) continue
+            val lastBlk = curBlocks.last()
+            val firstNext = nextBlocks.first()
+            if (lastBlk is DocxPageBlock.Paragraph && firstNext is DocxPageBlock.Paragraph &&
+                !lastBlk.hasBottomRule && lastBlk.alignment != "center" && firstNext.alignment != "center"
+            ) {
+                val trimmedLast = lastBlk.text.trimEnd()
+                val trimmedFirst = firstNext.text.trimStart()
+                val continuesSentence = trimmedLast.isNotEmpty() && trimmedFirst.isNotEmpty() &&
+                    (trimmedLast.last() !in terminalChars || trimmedFirst.first().isLowerCase())
+                if (continuesSentence) {
+                    val dehyphen = trimmedLast.endsWith("-") && trimmedFirst.first().isLowerCase()
+                    val joinedText = if (dehyphen) {
+                        trimmedLast.dropLast(1) + trimmedFirst
+                    } else {
+                        "$trimmedLast $trimmedFirst"
+                    }
+                    val joinedRuns = if (lastBlk.runs.isNotEmpty() && firstNext.runs.isNotEmpty()) {
+                        val r1 = if (dehyphen) {
+                            val tail = lastBlk.runs.last()
+                            lastBlk.runs.dropLast(1) + tail.copy(text = tail.text.trimEnd().removeSuffix("-"))
+                        } else lastBlk.runs
+                        val r2 = if (dehyphen) {
+                            firstNext.runs
+                        } else {
+                            listOf(firstNext.runs.first().copy(text = " ${firstNext.runs.first().text}")) + firstNext.runs.drop(1)
+                        }
+                        coalesceIdenticalRuns(r1 + r2)
+                    } else emptyList()
+                    val mergedAlign = if (lastBlk.alignment == "both" || firstNext.alignment == "both") "both" else lastBlk.alignment
+                    curBlocks[curBlocks.lastIndex] = lastBlk.copy(
+                        text = joinedText,
+                        alignment = mergedAlign,
+                        runs = joinedRuns
+                    )
+                    nextBlocks.removeAt(0)
+                }
+            }
+        }
+        return pages.mapIndexed { idx, p -> p.copy(blocks = mutableBlocksByPage[idx]) }
+    }
+
+    private fun coalesceIdenticalRuns(runs: List<DocxRunSpec>): List<DocxRunSpec> {
+        if (runs.size <= 1) return runs.toList()
+        val result = ArrayList<DocxRunSpec>(runs.size)
+        for (run in runs) {
+            if (run.text.isEmpty()) continue
+            val prev = result.lastOrNull()
+            if (prev != null &&
+                prev.isBold == run.isBold &&
+                prev.isItalic == run.isItalic &&
+                prev.isUnderline == run.isUnderline &&
+                abs(prev.fontSizePt - run.fontSizePt) <= 0.25f &&
+                prev.fontName == run.fontName &&
+                prev.colorHex == run.colorHex &&
+                prev.vertAlign == run.vertAlign
+            ) {
+                result[result.lastIndex] = prev.copy(text = prev.text + run.text)
+            } else {
+                result.add(run)
+            }
+        }
+        return result
     }
 
     internal fun escapeXml(input: String): String {
@@ -1502,7 +2268,7 @@ object PdfToWordConverter {
 <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:docDefaults>
     <w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="22"/></w:rPr></w:rPrDefault>
-    <w:pPrDefault><w:pPr><w:spacing w:after="100" w:line="264" w:lineRule="auto"/></w:pPr></w:pPrDefault>
+    <w:pPrDefault><w:pPr><w:spacing w:after="60" w:line="244" w:lineRule="auto"/></w:pPr></w:pPrDefault>
   </w:docDefaults>
   <w:style w:type="paragraph" w:styleId="Normal" w:default="1">
     <w:name w:val="Normal"/>

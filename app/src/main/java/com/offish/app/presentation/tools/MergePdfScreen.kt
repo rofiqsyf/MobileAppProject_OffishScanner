@@ -247,10 +247,11 @@ fun MergePdfScreen(
 
                                     IconButton(
                                         onClick = {
-                                            if (idx > 0) {
-                                                val temp = mergeList[idx]
-                                                mergeList[idx] = mergeList[idx - 1]
-                                                mergeList[idx - 1] = temp
+                                            val curIdx = mergeList.indexOfFirst { it.id == item.id }
+                                            if (curIdx > 0) {
+                                                val temp = mergeList[curIdx]
+                                                mergeList[curIdx] = mergeList[curIdx - 1]
+                                                mergeList[curIdx - 1] = temp
                                             }
                                         },
                                         enabled = idx > 0 && !isMerging
@@ -260,10 +261,11 @@ fun MergePdfScreen(
 
                                     IconButton(
                                         onClick = {
-                                            if (idx < mergeList.size - 1) {
-                                                val temp = mergeList[idx]
-                                                mergeList[idx] = mergeList[idx + 1]
-                                                mergeList[idx + 1] = temp
+                                            val curIdx = mergeList.indexOfFirst { it.id == item.id }
+                                            if (curIdx in 0 until mergeList.lastIndex) {
+                                                val temp = mergeList[curIdx]
+                                                mergeList[curIdx] = mergeList[curIdx + 1]
+                                                mergeList[curIdx + 1] = temp
                                             }
                                         },
                                         enabled = idx < mergeList.size - 1 && !isMerging
@@ -272,7 +274,7 @@ fun MergePdfScreen(
                                     }
 
                                     IconButton(
-                                        onClick = { mergeList.removeAt(idx) },
+                                        onClick = { mergeList.removeAll { it.id == item.id } },
                                         enabled = !isMerging
                                     ) {
                                         Icon(
@@ -287,7 +289,8 @@ fun MergePdfScreen(
                                 OutlinedTextField(
                                     value = item.pageRange,
                                     onValueChange = { newRange ->
-                                        mergeList[idx] = item.copy(pageRange = newRange)
+                                        val curIdx = mergeList.indexOfFirst { it.id == item.id }
+                                        if (curIdx >= 0) mergeList[curIdx] = mergeList[curIdx].copy(pageRange = newRange)
                                     },
                                     label = { Text("Halaman (All atau misal: 1-3, 5)") },
                                     singleLine = true,

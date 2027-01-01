@@ -41,10 +41,15 @@ object BitmapUtils {
         var current = bitmap
         val matrix = buildExifMatrix(orientation)
         if (matrix != null) {
-            val transformed = Bitmap.createBitmap(current, 0, 0, current.width, current.height, matrix, true)
-            if (transformed != current) {
-                current.recycle()
-                current = transformed
+            try {
+                val transformed = Bitmap.createBitmap(current, 0, 0, current.width, current.height, matrix, true)
+                if (transformed !== current) {
+                    current.recycle()
+                    current = transformed
+                }
+            } catch (_: OutOfMemoryError) {
+                System.gc()
+                return current
             }
         }
 
@@ -54,10 +59,15 @@ object BitmapUtils {
             val scale = safeMax.toFloat() / maxSide.toFloat()
             val targetW = (current.width * scale).toInt().coerceAtLeast(1)
             val targetH = (current.height * scale).toInt().coerceAtLeast(1)
-            val scaled = Bitmap.createScaledBitmap(current, targetW, targetH, true)
-            if (scaled != current) {
-                current.recycle()
-                current = scaled
+            try {
+                val scaled = Bitmap.createScaledBitmap(current, targetW, targetH, true)
+                if (scaled !== current) {
+                    current.recycle()
+                    current = scaled
+                }
+            } catch (_: OutOfMemoryError) {
+                System.gc()
+                return current
             }
         }
         return current
@@ -81,11 +91,24 @@ object BitmapUtils {
         val origH = options.outHeight
         if (origW <= 0 || origH <= 0) return null
 
-        options.inSampleSize = calculateInSampleSize(origW, origH, safeMax, safeMax)
-        options.inJustDecodeBounds = false
-        options.inPreferredConfig = Bitmap.Config.ARGB_8888
-
-        val bitmap = BitmapFactory.decodeFile(filePath, options) ?: return null
+        var sampleSize = calculateInSampleSize(origW, origH, safeMax, safeMax)
+        var bitmap: Bitmap? = null
+        while (sampleSize <= 64) {
+            try {
+                val decodeOpts = BitmapFactory.Options().apply {
+                    inJustDecodeBounds = false
+                    inSampleSize = sampleSize
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                bitmap = BitmapFactory.decodeFile(filePath, decodeOpts)
+                if (bitmap != null) break
+                break
+            } catch (_: OutOfMemoryError) {
+                System.gc()
+                sampleSize *= 2
+            }
+        }
+        val decoded = bitmap ?: return null
 
         val orientation = try {
             ExifInterface(filePath).getAttributeInt(
@@ -96,7 +119,7 @@ object BitmapUtils {
             ExifInterface.ORIENTATION_NORMAL
         }
 
-        return applyOrientationAndScale(bitmap, orientation, safeMax)
+        return applyOrientationAndScale(decoded, orientation, safeMax)
     }
 
     /**
@@ -126,16 +149,28 @@ object BitmapUtils {
             val origH = options.outHeight
             if (origW <= 0 || origH <= 0) return null
 
-            options.inSampleSize = calculateInSampleSize(origW, origH, safeMax, safeMax)
-            options.inJustDecodeBounds = false
-            options.inPreferredConfig = Bitmap.Config.ARGB_8888
+            var sampleSize = calculateInSampleSize(origW, origH, safeMax, safeMax)
+            var bitmap: Bitmap? = null
+            while (sampleSize <= 64) {
+                try {
+                    val decodeOpts = BitmapFactory.Options().apply {
+                        inJustDecodeBounds = false
+                        inSampleSize = sampleSize
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    }
+                    bitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream, null, decodeOpts)
+                    }
+                    break
+                } catch (_: OutOfMemoryError) {
+                    System.gc()
+                    sampleSize *= 2
+                }
+            }
+            val decoded = bitmap ?: return null
 
-            val bitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, options)
-            } ?: return null
-
-            applyOrientationAndScale(bitmap, orientation, safeMax)
-        } catch (e: Exception) {
+            applyOrientationAndScale(decoded, orientation, safeMax)
+        } catch (e: Throwable) {
             e.printStackTrace()
             null
         }
@@ -209,7 +244,7 @@ object BitmapUtils {
                 destFile.delete()
                 null
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             e.printStackTrace()
             null
         }

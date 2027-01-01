@@ -64,9 +64,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.offish.app.OffishApplication
 import com.offish.app.data.repository.DocumentRepository
 import com.offish.app.domain.model.Document
 import com.offish.app.engine.word.ConversionWarning
+import com.offish.app.engine.word.HybridServerConverter
 import com.offish.app.engine.word.PdfToWordConverter
 import com.offish.app.engine.word.WordToPdfConverter
 import com.offish.app.presentation.components.ShimmerSkeletonBox
@@ -292,12 +294,12 @@ fun WordToPdfScreen(
                         }
                         Column {
                             Text(
-                                if (selectedTabIndex == 0) "Konversi Word ke PDF Offline" else "Konversi PDF ke Word Editable",
+                                if (selectedTabIndex == 0) "Word ke PDF" else "PDF ke Word",
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 14.sp
                             )
                             Text(
-                                "100% On-Device & Privasi Aman. Menjaga teks, format tebal/miring, warna, margin, dan tabel dasar tanpa upload ke server.",
+                                "Pertahankan tata letak, margin, header, footer, dan tabel dokumen Anda.",
                                 fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -453,22 +455,60 @@ fun WordToPdfScreen(
                             conversionProgress = 5
                             errorMessage = null
 
+                            val activeTab = selectedTabIndex
+                            val activeFileName = selectedFileName
                             scope.launch(Dispatchers.IO) {
                                 try {
-                                    if (selectedTabIndex == 0) {
+                                    if (activeTab == 0) {
                                         // Word to PDF
-                                        val rawName = selectedFileName?.replace(Regex("\\.(docx|doc)$", RegexOption.IGNORE_CASE), "")
+                                        val rawName = activeFileName?.replace(Regex("\\.(docx|doc)$", RegexOption.IGNORE_CASE), "")
                                             ?: "Word_Dokumen"
                                         val outName = rawName.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifBlank { "Word_Dokumen" }
                                         val uniqueId = UUID.randomUUID().toString().take(8)
                                         val outPdfFile = File(context.filesDir, "documents/${outName}_${uniqueId}.pdf")
+                                        val prefs = (context.applicationContext as? OffishApplication)
+                                            ?.preferencesRepository?.preferences?.value
 
-                                        val result = WordToPdfConverter.convertDocxToPdf(
-                                            docxFile = file,
-                                            outputPdfFile = outPdfFile,
-                                            onProgress = { p -> scope.launch(Dispatchers.Main) { conversionProgress = p } },
-                                            context = context
-                                        )
+                                        var usedHybridServer = false
+                                        val result = if (prefs != null && prefs.hybridServerEnabled &&
+                                            HybridServerConverter.isValidServerUrl(prefs.hybridServerUrl)
+                                        ) {
+                                            scope.launch(Dispatchers.Main) { conversionProgress = 35 }
+                                            val ok = HybridServerConverter.convertWordToPdf(
+                                                serverBaseUrl = prefs.hybridServerUrl,
+                                                inputFile = file,
+                                                outputPdfFile = outPdfFile,
+                                                apiToken = prefs.hybridServerToken
+                                            )
+                                            if (ok && outPdfFile.exists() && outPdfFile.length() > 0L) {
+                                                usedHybridServer = true
+                                                scope.launch(Dispatchers.Main) { conversionProgress = 100 }
+                                                val pages = FileUtils.getPdfPageCount(outPdfFile).coerceAtLeast(1)
+                                                com.offish.app.engine.word.WordToPdfResult(
+                                                    outputFile = outPdfFile,
+                                                    pageCount = pages,
+                                                    warnings = emptyList()
+                                                )
+                                            } else {
+                                                WordToPdfConverter.convertDocxToPdf(
+                                                    docxFile = file,
+                                                    outputPdfFile = outPdfFile,
+                                                    onProgress = { p -> scope.launch(Dispatchers.Main) { conversionProgress = p.coerceAtLeast(conversionProgress) } },
+                                                    context = context
+                                                )
+                                            }
+                                        } else {
+                                            WordToPdfConverter.convertDocxToPdf(
+                                                docxFile = file,
+                                                outputPdfFile = outPdfFile,
+                                                onProgress = { p -> scope.launch(Dispatchers.Main) { conversionProgress = p.coerceAtLeast(conversionProgress) } },
+                                                context = context
+                                            )
+                                        }
+
+                                        if (!outPdfFile.exists() || outPdfFile.length() <= 0L) {
+                                            throw IllegalStateException("File PDF hasil konversi kosong.")
+                                        }
 
                                         val doc = Document(
                                             id = UUID.randomUUID().toString(),
@@ -479,7 +519,7 @@ fun WordToPdfScreen(
                                             fileSize = outPdfFile.length(),
                                             createdAt = System.currentTimeMillis(),
                                             updatedAt = System.currentTimeMillis(),
-                                            tags = listOf("Word", "PDF")
+                                            tags = if (usedHybridServer) listOf("Word", "PDF", "Ultra") else listOf("Word", "PDF")
                                         )
                                         documentRepository.saveDocument(doc)
 
@@ -490,18 +530,51 @@ fun WordToPdfScreen(
                                         }
                                     } else {
                                         // PDF to Word
-                                        val rawName = selectedFileName?.replace(Regex("\\.pdf$", RegexOption.IGNORE_CASE), "")
+                                        val rawName = activeFileName?.replace(Regex("\\.pdf$", RegexOption.IGNORE_CASE), "")
                                             ?: "PDF_Terkonversi"
                                         val outName = rawName.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifBlank { "PDF_Terkonversi" }
                                         val uniqueId = UUID.randomUUID().toString().take(8)
                                         val outDocxFile = File(context.filesDir, "documents/${outName}_${uniqueId}.docx")
+                                        val prefs = (context.applicationContext as? OffishApplication)
+                                            ?.preferencesRepository?.preferences?.value
 
-                                        val result = PdfToWordConverter.convertPdfToDocx(
-                                            pdfFile = file,
-                                            outputDocxFile = outDocxFile,
-                                            ocrEngine = com.offish.app.engine.ocr.OcrEngine,
-                                            onProgress = { p -> scope.launch(Dispatchers.Main) { conversionProgress = p } }
-                                        )
+                                        var usedHybridServer = false
+                                        val result = if (prefs != null && prefs.hybridServerEnabled &&
+                                            HybridServerConverter.isValidServerUrl(prefs.hybridServerUrl)
+                                        ) {
+                                            scope.launch(Dispatchers.Main) { conversionProgress = 35 }
+                                            val ok = HybridServerConverter.convertPdfToWord(
+                                                serverBaseUrl = prefs.hybridServerUrl,
+                                                inputPdfFile = file,
+                                                outputDocxFile = outDocxFile,
+                                                apiToken = prefs.hybridServerToken
+                                            )
+                                            if (ok && outDocxFile.exists() && outDocxFile.length() > 0L) {
+                                                usedHybridServer = true
+                                                scope.launch(Dispatchers.Main) { conversionProgress = 100 }
+                                                val pages = FileUtils.getPdfPageCount(file).coerceAtLeast(1)
+                                                com.offish.app.engine.word.PdfToWordResult(
+                                                    outputFile = outDocxFile,
+                                                    extractedParagraphCount = pages,
+                                                    isOcrUsed = false,
+                                                    pageCount = pages
+                                                )
+                                            } else {
+                                                PdfToWordConverter.convertPdfToDocx(
+                                                    pdfFile = file,
+                                                    outputDocxFile = outDocxFile,
+                                                    ocrEngine = com.offish.app.engine.ocr.OcrEngine,
+                                                    onProgress = { p -> scope.launch(Dispatchers.Main) { conversionProgress = p } }
+                                                )
+                                            }
+                                        } else {
+                                            PdfToWordConverter.convertPdfToDocx(
+                                                pdfFile = file,
+                                                outputDocxFile = outDocxFile,
+                                                ocrEngine = com.offish.app.engine.ocr.OcrEngine,
+                                                onProgress = { p -> scope.launch(Dispatchers.Main) { conversionProgress = p } }
+                                            )
+                                        }
 
                                         if (!outDocxFile.exists() || outDocxFile.length() == 0L) {
                                             throw IllegalStateException("File Word hasil konversi kosong.")
@@ -517,20 +590,11 @@ fun WordToPdfScreen(
                                             fileSize = outDocxFile.length(),
                                             createdAt = System.currentTimeMillis(),
                                             updatedAt = System.currentTimeMillis(),
-                                            tags = listOf("Word")
+                                            tags = if (usedHybridServer) listOf("Word", "Ultra") else listOf("Word")
                                         )
                                         documentRepository.saveDocument(wordDoc)
 
-                                        val modeDesc = buildString {
-                                            append("${result.pageCount} Halaman • ${result.extractedParagraphCount} Blok")
-                                            if (result.embeddedImagePageCount > 0 && !result.isOcrUsed) {
-                                                append(" • Mode Visual Presisi")
-                                            } else if (result.isOcrUsed) {
-                                                append(" • OCR & Tata Letak")
-                                            } else {
-                                                append(" • Teks Digital")
-                                            }
-                                        }
+                                        val modeDesc = "${result.pageCount} Halaman • Siap dibuka & diedit"
 
                                         withContext(Dispatchers.Main) {
                                             convertedDocxFile = outDocxFile
