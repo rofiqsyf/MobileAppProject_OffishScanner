@@ -26,6 +26,7 @@ local.properties
 
 # Native / NDK
 native/**/target/
+app/src/main/jniLibs/**/*.so
 .externalNativeBuild/
 .cxx/
 captures/

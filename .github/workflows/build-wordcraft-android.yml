@@ -3,7 +3,7 @@ name: Build WordCraft native library (Android arm64-v8a)
 # Compiles storytold/wordcraft (MIT OR Apache-2.0) into liboffish_wordcraft_jni.so in the cloud,
 # so no Rust / NDK toolchain is needed on the developer machine.
 # Run manually from the Actions tab, then download the artifact and put the .so into
-#   app/src/main/jniLibs/arm64-v8a/liboffish_wordcraft_jni.so
+#   app/src/main/jniLibs/<abi>/liboffish_wordcraft_jni.so  (copy the whole jniLibs folder)
 
 on:
   workflow_dispatch:
@@ -48,7 +48,7 @@ jobs:
       - name: Install Rust (stable) with Android target
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
 
       - name: Install Android NDK
         uses: nttld/setup-ndk@v1
@@ -70,25 +70,27 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
 
-      - name: Build liboffish_wordcraft_jni.so (arm64-v8a)
+      - name: Build liboffish_wordcraft_jni.so (arm64-v8a, armeabi-v7a, x86_64, x86)
         working-directory: wordcraft-src
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         run: |
-          cargo ndk -t arm64-v8a -o ../dist/jniLibs build --release -p offish-wordcraft-jni
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -t x86 -o ../dist/jniLibs build --release -p offish-wordcraft-jni
 
       - name: Verify exported JNI symbol and size
         run: |
-          SO=dist/jniLibs/arm64-v8a/liboffish_wordcraft_jni.so
-          ls -l "$SO"
-          file "$SO"
-          nm -D --defined-only "$SO" | grep Java_com_offish_app_engine_word_WordcraftNative_nativeConvert
+          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
+            SO=dist/jniLibs/$abi/liboffish_wordcraft_jni.so
+            ls -l "$SO"
+            file "$SO"
+            nm -D --defined-only "$SO" | grep Java_com_offish_app_engine_word_WordcraftNative_nativeConvert
+          done
 
       - name: Upload native library
         uses: actions/upload-artifact@v4
         with:
-          name: liboffish_wordcraft_jni-arm64-v8a
-          path: dist/jniLibs/arm64-v8a/liboffish_wordcraft_jni.so
+          name: liboffish_wordcraft_jni-all-abis
+          path: dist/jniLibs/
           if-no-files-found: error
 
       - name: Upload license notices
