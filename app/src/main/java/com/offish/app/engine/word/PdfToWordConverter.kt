@@ -156,6 +156,20 @@ object PdfToWordConverter {
             emptyList()
         }
 
+        // Experimental native offline PDF -> DOCX engine (used only when .so is bundled
+        // and the PDF already carries an embedded text layer; scanned PDFs stay on OCR).
+        val hasEmbeddedText = nativePages.any { it.lines.isNotEmpty() }
+        if (hasEmbeddedText && PdfcraftNative.convertPdfToDocx(pdfFile, outputDocxFile)) {
+            onProgress?.invoke(100)
+            return PdfToWordResult(
+                outputFile = outputDocxFile,
+                extractedParagraphCount = nativePages.sumOf { it.lines.size }.coerceAtLeast(1),
+                isOcrUsed = false,
+                pageCount = nativePages.size.coerceAtLeast(1),
+                embeddedImagePageCount = 0
+            )
+        }
+
         val hfBundle = extractHeadersFootersAndMargins(nativePages)
         val structuredPages = mutableListOf<StructuredDocxPage>()
         var ocrUsed = false

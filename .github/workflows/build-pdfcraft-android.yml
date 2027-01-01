@@ -1,0 +1,104 @@
+name: Build PdfCraft native library (Android arm64-v8a)
+
+# Experimental PDF -> DOCX native engine built from storytold/pdfcraft (MIT OR Apache-2.0)
+# in the cloud, so no Rust / NDK toolchain is needed on the developer machine.
+# Targets arm64-v8a only (matching APK ABI export rules in AGENTS.md).
+# Download the artifact and place it at:
+#   app/src/main/jniLibs/arm64-v8a/liboffish_pdfcraft_jni.so
+
+on:
+  workflow_dispatch:
+    inputs:
+      pdfcraft_ref:
+        description: "storytold/pdfcraft commit or tag to build"
+        required: false
+        default: "04ca55ba5130260adc25934746d8f6a14d93fc09"
+  push:
+    paths:
+      - "native/offish-pdfcraft-jni/**"
+      - ".github/workflows/build-pdfcraft-android.yml"
+
+env:
+  PDFCRAFT_REF: ${{ github.event.inputs.pdfcraft_ref || '04ca55ba5130260adc25934746d8f6a14d93fc09' }}
+  NDK_VERSION: r27c
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
+  CARGO_PROFILE_RELEASE_LTO: "thin"
+  CARGO_PROFILE_RELEASE_STRIP: "symbols"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+  CARGO_PROFILE_RELEASE_PANIC: "unwind"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout Offish
+        uses: actions/checkout@v4
+
+      - name: Checkout PdfCraft (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: storytold/pdfcraft
+          ref: ${{ env.PDFCRAFT_REF }}
+          path: pdfcraft-src
+
+      - name: Add JNI crate into the PdfCraft workspace
+        run: cp -r native/offish-pdfcraft-jni pdfcraft-src/apps/offish-pdfcraft-jni
+
+      - name: Install Rust (stable) with Android arm64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install Android NDK
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: false
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            pdfcraft-src/target
+          key: pdfcraft-android-${{ env.PDFCRAFT_REF }}-${{ hashFiles('native/offish-pdfcraft-jni/**') }}
+          restore-keys: pdfcraft-android-${{ env.PDFCRAFT_REF }}-
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build liboffish_pdfcraft_jni.so (arm64-v8a)
+        working-directory: pdfcraft-src
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          cargo ndk -t arm64-v8a -o ../dist/jniLibs build --release -p offish-pdfcraft-jni
+
+      - name: Verify exported JNI symbol and size
+        run: |
+          SO=dist/jniLibs/arm64-v8a/liboffish_pdfcraft_jni.so
+          ls -lh "$SO"
+          file "$SO"
+          nm -D --defined-only "$SO" | grep Java_com_offish_app_engine_word_PdfcraftNative_nativeConvert
+
+      - name: Upload native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: liboffish_pdfcraft_jni-arm64-v8a
+          path: dist/jniLibs/arm64-v8a/liboffish_pdfcraft_jni.so
+          if-no-files-found: error
+
+      - name: Upload license notices
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdfcraft-licenses
+          path: |
+            pdfcraft-src/LICENSE-MIT
+            pdfcraft-src/LICENSE-APACHE
+            pdfcraft-src/NOTICE
+            pdfcraft-src/ATTRIBUTION.md
+          if-no-files-found: warn

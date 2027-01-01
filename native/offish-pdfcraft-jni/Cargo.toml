@@ -1,0 +1,19 @@
+[package]
+name = "offish-pdfcraft-jni"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Optional JNI bridge exposing PdfCraft PDF -> DOCX export to the Offish Android app"
+
+# This crate is NOT built standalone: the CI workflow copies it into the pinned
+# storytold/pdfcraft checkout (apps/offish-pdfcraft-jni) so it resolves the
+# `pdfcraft-engine` path dependency and reuses PdfCraft's own Cargo.lock.
+
+[lib]
+name = "offish_pdfcraft_jni"
+crate-type = ["cdylib"]
+
+[dependencies]
+pdfcraft-engine = { path = "../../crates/engine" }
+jni = "0.21"
