@@ -28,7 +28,9 @@ data class ExtractedPdfRunSpan(
     val isBold: Boolean = false,
     val isItalic: Boolean = false,
     val isUnderline: Boolean = false,
+    val isStrike: Boolean = false,
     val colorHex: String? = null,
+    val shdFillHex: String? = null,
     val fontName: String? = null
 )
 
@@ -42,7 +44,9 @@ data class ExtractedPdfLine(
     val endX: Float = x + text.length * fontSize * 0.48f,
     val fontName: String? = null,
     val isUnderline: Boolean = false,
+    val isStrike: Boolean = false,
     val colorHex: String? = null,
+    val shdFillHex: String? = null,
     val runs: List<ExtractedPdfRunSpan> = emptyList()
 )
 
@@ -155,7 +159,8 @@ object PdfTextExtractor {
 
                     val (groupedLines, filteredRules) = groupSpansAndFilterUnderlines(
                         spans = spanCollector.spans,
-                        vectorLines = vecCollector.segments
+                        vectorLines = vecCollector.segments,
+                        filledRects = vecCollector.filledRects
                     )
 
                     pagesOut.add(
@@ -182,6 +187,7 @@ object PdfTextExtractor {
         private val pageHeightPt: Float
     ) : PDFTextStripper() {
         val spans = mutableListOf<TextSpan>()
+        private val glyphColors = java.util.IdentityHashMap<TextPosition, String>()
 
         init {
             sortByPosition = true
@@ -191,13 +197,24 @@ object PdfTextExtractor {
         }
 
         override fun processTextPosition(text: TextPosition?) {
+            if (text != null) {
+                try {
+                    val rgb = graphicsState?.nonStrokingColor?.toRGB()
+                    if (rgb != null) {
+                        val hex = String.format(Locale.US, "%06X", rgb and 0xFFFFFF)
+                        if (hex != "000000" && hex != "FFFFFF") {
+                            glyphColors[text] = hex
+                        }
+                    }
+                } catch (_: Throwable) { }
+            }
             super.processTextPosition(text)
         }
 
         override fun writeString(text: String?, textPositions: MutableList<TextPosition>?) {
             if (text.isNullOrEmpty() || textPositions.isNullOrEmpty()) return
 
-            val colorHex = try {
+            val fallbackColorHex = try {
                 val rgb = graphicsState?.nonStrokingColor?.toRGB()
                 if (rgb != null) {
                     val hex = String.format(Locale.US, "%06X", rgb and 0xFFFFFF)
@@ -207,7 +224,8 @@ object PdfTextExtractor {
 
             // Walk glyph-by-glyph using real xDirAdj/widthDirAdj coordinates so:
             // 1) Tight kerning ("Aplikasi", "202", "Junior") never gets fake spaces injected
-            // 2) Wide horizontal gaps (> max(1.35 * fontSize, 11.5pt)) split into distinct table-column spans!
+            // 2) Wide horizontal gaps (> max(1.38 * fontSize, 11.5pt)) split into distinct table-column spans!
+            // 3) Style, font-family, and per-glyph RGB color changes stay cleanly isolated in distinct spans!
             val sb = StringBuilder()
             var segStartX = 0f
             var segEndX = 0f
@@ -216,6 +234,7 @@ object PdfTextExtractor {
             var segBold = false
             var segItalic = false
             var segFontFamily: String? = null
+            var segColorHex: String? = null
             var hasOpenSeg = false
 
             fun flushSeg() {
@@ -231,7 +250,7 @@ object PdfTextExtractor {
                             fontSize = segFontSize.coerceIn(5f, 96f),
                             isBold = segBold,
                             isItalic = segItalic,
-                            colorHex = colorHex,
+                            colorHex = segColorHex,
                             fontName = segFontFamily
                         )
                     )
@@ -251,6 +270,8 @@ object PdfTextExtractor {
                 val it = fName.contains("Italic", ignoreCase = true) ||
                     fName.contains("Oblique", ignoreCase = true)
                 val fs = (tp.fontSizeInPt.takeIf { s -> s > 1f } ?: tp.yScale.coerceIn(6f, 72f)).coerceIn(5f, 96f)
+                val gFam = cleanPdfFontFamily(fName)
+                val gCol = glyphColors[tp] ?: fallbackColorHex
                 val gx = tp.xDirAdj
                 val gw = tp.widthDirAdj.coerceAtLeast(0.5f)
                 val gy = pageHeightPt - tp.yDirAdj
@@ -275,13 +296,17 @@ object PdfTextExtractor {
                     segFontSize = fs
                     segBold = b
                     segItalic = it
-                    segFontFamily = cleanPdfFontFamily(fName)
+                    segFontFamily = gFam
+                    segColorHex = gCol
                     sb.append(uni)
                     hasOpenSeg = true
                 } else {
                     val gap = gx - segEndX
                     val yDiff = abs(gy - segBottomUpY)
-                    val styleChanged = b != segBold || it != segItalic || abs(fs - segFontSize) > 1.2f
+                    val styleChanged = b != segBold || it != segItalic ||
+                        abs(fs - segFontSize) > 1.2f ||
+                        gFam != segFontFamily ||
+                        gCol != segColorHex
                     val colGapThreshold = max(segFontSize * 1.38f, 11.5f)
                     val wordSpaceThreshold = (segFontSize * 0.17f).coerceAtLeast(1.35f)
 
@@ -293,7 +318,8 @@ object PdfTextExtractor {
                         segFontSize = fs
                         segBold = b
                         segItalic = it
-                        segFontFamily = cleanPdfFontFamily(fName)
+                        segFontFamily = gFam
+                        segColorHex = gCol
                         sb.append(uni)
                         hasOpenSeg = true
                     } else {
@@ -589,7 +615,7 @@ object PdfTextExtractor {
                 parseContentStream(combinedStream.toString(), fonts)
             } else ParsedStreamContent(emptyList(), emptyList(), emptyList())
 
-            val (lines, filteredRules) = groupSpansAndFilterUnderlines(parsed.spans, parsed.vectorLines)
+            val (lines, filteredRules) = groupSpansAndFilterUnderlines(parsed.spans, parsed.vectorLines, parsed.filledRects)
             results.add(
                 ExtractedPdfPage(
                     pageIndex = pageIdx,
@@ -629,7 +655,9 @@ object PdfTextExtractor {
         val isItalic: Boolean,
         val colorHex: String? = null,
         val fontName: String? = null,
-        val isUnderline: Boolean = false
+        val isUnderline: Boolean = false,
+        val isStrike: Boolean = false,
+        val shdFillHex: String? = null
     )
 
     private data class ParsedStreamContent(
@@ -1361,35 +1389,64 @@ object PdfTextExtractor {
      */
     private fun groupSpansAndFilterUnderlines(
         spans: List<TextSpan>,
-        vectorLines: List<ExtractedPdfSegment>
+        vectorLines: List<ExtractedPdfSegment>,
+        filledRects: List<ExtractedPdfFilledRect> = emptyList()
     ): Pair<List<ExtractedPdfLine>, List<ExtractedPdfSegment>> {
         if (spans.isEmpty()) return emptyList<ExtractedPdfLine>() to vectorLines
 
-        val underlineIndices = HashSet<Int>()
+        val decorationIndices = HashSet<Int>()
         val enrichedSpans = spans.map { s ->
             val spanW = (s.endX - s.x).coerceAtLeast(4f)
             val dropTol = (s.fontSize * 0.32f).coerceIn(3.5f, 6.5f)
+            val strikeMinY = s.y + s.fontSize * 0.19f
+            val strikeMaxY = s.y + s.fontSize * 0.48f
             var underlined = s.isUnderline
+            var struck = s.isStrike
             for ((idx, seg) in vectorLines.withIndex()) {
                 if (!seg.isHorizontal || seg.strokeWidth > 2.4f) continue
                 val segW = seg.maxX - seg.minX
+                val overlap = min(seg.maxX, s.endX) - max(seg.minX, s.x)
                 // Underline sits slightly below baseline and closely matches the text span horizontal extent
                 if (seg.minY in (s.y - dropTol)..(s.y + 1.0f) &&
                     segW <= spanW * 1.38f &&
                     abs(seg.minX - s.x) <= max(s.fontSize * 0.9f, 8f) &&
-                    min(seg.maxX, s.endX) - max(seg.minX, s.x) >= spanW * 0.72f
+                    overlap >= spanW * 0.72f
                 ) {
                     underlined = true
-                    underlineIndices.add(idx)
+                    decorationIndices.add(idx)
+                } else if (seg.minY in strikeMinY..strikeMaxY &&
+                    segW <= spanW * 1.35f &&
+                    overlap >= spanW * 0.58f
+                ) {
+                    struck = true
+                    decorationIndices.add(idx)
                 }
             }
-            if (underlined != s.isUnderline) s.copy(isUnderline = underlined) else s
+            // Detect tight inline highlight / monospace-pill background shading directly behind the span
+            var fillBg = s.shdFillHex
+            if (fillBg == null && filledRects.isNotEmpty()) {
+                val midX = (s.x + s.endX) * 0.5f
+                val midY = s.y + s.fontSize * 0.35f
+                val tightHit = filledRects.firstOrNull { rect ->
+                    val rectH = rect.top - rect.bottom
+                    val rectW = rect.right - rect.left
+                    rect.fillHex != "FFFFFF" &&
+                        rectH in (s.fontSize * 0.55f)..(s.fontSize * 2.1f) &&
+                        rectW in (spanW * 0.65f)..(spanW * 1.6f + 24f) &&
+                        midX in (rect.left - 2f)..(rect.right + 2f) &&
+                        midY in (rect.bottom - 2f)..(rect.top + 2f)
+                }
+                fillBg = tightHit?.fillHex
+            }
+            if (underlined != s.isUnderline || struck != s.isStrike || fillBg != s.shdFillHex) {
+                s.copy(isUnderline = underlined, isStrike = struck, shdFillHex = fillBg)
+            } else s
         }
 
-        val cleanedVectorLines = if (underlineIndices.isEmpty()) {
+        val cleanedVectorLines = if (decorationIndices.isEmpty()) {
             vectorLines
         } else {
-            vectorLines.filterIndexed { idx, _ -> idx !in underlineIndices }
+            vectorLines.filterIndexed { idx, _ -> idx !in decorationIndices }
         }
 
         val verticalRules = cleanedVectorLines.filter { it.isVertical }
@@ -1433,7 +1490,10 @@ object PdfTextExtractor {
                             lastRun.isBold == s.isBold &&
                             lastRun.isItalic == s.isItalic &&
                             lastRun.isUnderline == s.isUnderline &&
+                            lastRun.isStrike == s.isStrike &&
                             lastRun.colorHex == s.colorHex &&
+                            lastRun.shdFillHex == s.shdFillHex &&
+                            lastRun.fontName == s.fontName &&
                             abs(lastRun.fontSize - s.fontSize) <= 0.6f
                         ) {
                             runList[runList.lastIndex] = lastRun.copy(
@@ -1450,7 +1510,9 @@ object PdfTextExtractor {
                                     isBold = s.isBold,
                                     isItalic = s.isItalic,
                                     isUnderline = s.isUnderline,
+                                    isStrike = s.isStrike,
                                     colorHex = s.colorHex,
+                                    shdFillHex = s.shdFillHex,
                                     fontName = s.fontName
                                 )
                             )
@@ -1473,7 +1535,9 @@ object PdfTextExtractor {
                             endX = max(last.endX, first.x + 1f),
                             fontName = first.fontName,
                             isUnderline = cellSpans.all { it.isUnderline },
+                            isStrike = cellSpans.all { it.isStrike },
                             colorHex = first.colorHex.takeIf { c -> cellSpans.all { it.colorHex == c } },
+                            shdFillHex = first.shdFillHex.takeIf { f -> cellSpans.all { it.shdFillHex == f } },
                             runs = runList
                         )
                     )

@@ -592,4 +592,91 @@ class PdfToWordConverterTest {
         assertFalse("Continuous text pages must not inject hard <w:br w:type=\"page\"/> spillover breaks", docXml.contains("<w:br w:type=\"page\"/>"))
         assertTrue("Justified paragraph must emit <w:jc w:val=\"both\"/>", docXml.contains("<w:jc w:val=\"both\"/>"))
     }
+
+    @Test
+    fun testFourDocLessonsLandscapeOrientationTwoColHeaderFooterStrikeHighlightAndCallout() {
+        // Replicates real features from the 4 uploaded evaluation documents:
+        // 1) A4 Landscape (842 x 595 pt) with w:orient="landscape"
+        // 2) Single-page left+right header & footer ("Page 1 of 2") -> borderless 2-col table with live PAGE/NUMPAGES
+        // 3) Strikethrough (<w:strike/>) + highlight shading (<w:shd>) in strict ECMA-376 EG_RPrBase order
+        // 4) Left-bordered callout box (<w:left ... w:color="0F766E"/> + <w:shd ... w:fill="F0FDFA"/>) in strict CT_PPr order
+        val landscapeLines = listOf(
+            ExtractedPdfLine("DOKUMEN UJI KONVERSI #02 — LANSKAP", x = 50f, y = 555f, fontSize = 8.5f, isBold = true, endX = 250f, colorHex = "065F46"),
+            ExtractedPdfLine("Format: Matriks Tabel Lebar", x = 660f, y = 555f, fontSize = 8.5f, isBold = false, endX = 790f, colorHex = "4B5563"),
+            ExtractedPdfLine("Matriks Pengujian Multi-Kolom", x = 50f, y = 490f, fontSize = 18f, isBold = true, endX = 340f),
+            ExtractedPdfLine(
+                text = "teks dicoret dan penandaan warna latar",
+                x = 50f,
+                y = 430f,
+                fontSize = 11f,
+                endX = 320f,
+                runs = listOf(
+                    ExtractedPdfRunSpan("teks dicoret", x = 50f, endX = 120f, fontSize = 11f, isStrike = true, colorHex = "B91C1C"),
+                    ExtractedPdfRunSpan(" dan ", x = 120f, endX = 148f, fontSize = 11f),
+                    ExtractedPdfRunSpan("penandaan warna latar", x = 148f, endX = 320f, fontSize = 11f, shdFillHex = "FEF08A")
+                )
+            ),
+            ExtractedPdfLine("Catatan Pengujian: Kotak callout beraksen kiri.", x = 66f, y = 370f, fontSize = 10.5f, endX = 360f),
+            ExtractedPdfLine("Uji PDF 2 — Matriks Jadwal (Lanskap)", x = 50f, y = 36f, fontSize = 8.5f, endX = 240f, colorHex = "64748B"),
+            ExtractedPdfLine("Page 1 of 2", x = 735f, y = 36f, fontSize = 8.5f, endX = 790f, colorHex = "64748B")
+        )
+        val calloutRects = listOf(
+            ExtractedPdfFilledRect(left = 50f, bottom = 358f, right = 54f, top = 388f, fillHex = "0F766E"),
+            ExtractedPdfFilledRect(left = 50f, bottom = 358f, right = 790f, top = 388f, fillHex = "F0FDFA")
+        )
+
+        val hf = PdfToWordConverter.extractHeadersFootersAndMargins(
+            listOf(ExtractedPdfPage(0, widthPt = 842f, heightPt = 595f, lines = landscapeLines, filledRects = calloutRects))
+        )
+        assertEquals(2, hf.headerLines.size)
+        assertEquals(2, hf.footerLines.size)
+
+        val blocks = PdfToWordConverter.buildBlocksFromNativeLines(
+            lines = hf.bodyLinesByPage[0]!!,
+            pageWidthPt = 842f,
+            filledRects = calloutRects
+        )
+        val calloutPara = blocks.filterIsInstance<DocxPageBlock.Paragraph>().firstOrNull { it.text.contains("Catatan Pengujian") }
+        assertNotNull("Expected callout paragraph block", calloutPara)
+        assertEquals("0F766E", calloutPara!!.leftBorderColorHex)
+        assertEquals("F0FDFA", calloutPara.shadingFillHex)
+
+        val docxBytes = PdfToWordConverter.buildDocxBytesFromPages(
+            pages = listOf(StructuredDocxPage(0, 842f, 595f, blocks)),
+            pageWidthPt = 842f,
+            pageHeightPt = 595f,
+            margins = hf.margins,
+            headerLines = hf.headerLines,
+            footerLines = hf.footerLines
+        )
+
+        val entries = mutableMapOf<String, String>()
+        ZipInputStream(ByteArrayInputStream(docxBytes)).use { zis ->
+            var e = zis.nextEntry
+            while (e != null) {
+                entries[e.name] = String(zis.readBytes(), Charsets.UTF_8)
+                zis.closeEntry()
+                e = zis.nextEntry
+            }
+        }
+        val docXml = entries["word/document.xml"]!!
+        val hdrXml = entries["word/header1.xml"]!!
+        val ftrXml = entries["word/footer1.xml"]!!
+
+        // 1) Landscape orientation attribute
+        assertTrue("Landscape PDF must emit w:orient=\"landscape\"", docXml.contains("""w:orient="landscape""""))
+        // 2) Two-column borderless header & footer with dynamic PAGE / NUMPAGES fields
+        assertTrue("Left+right header must emit a 2-col table", hdrXml.contains("<w:tbl>") && hdrXml.contains("""<w:jc w:val="right"/>"""))
+        assertTrue("Left+right footer must emit a 2-col table", ftrXml.contains("<w:tbl>") && ftrXml.contains("""<w:fldSimple w:instr=" PAGE ">""") && ftrXml.contains("""<w:fldSimple w:instr=" NUMPAGES ">"""))
+        // 3) Strict ECMA-376 EG_RPrBase order: strike before color, shd after sz
+        val strikeIdx = docXml.indexOf("<w:strike/>")
+        val colorIdx = docXml.indexOf("""<w:color w:val="B91C1C"/>""")
+        assertTrue("Expected <w:strike/> before <w:color/>", strikeIdx in 0 until colorIdx)
+        assertTrue("Expected highlight shading <w:shd ... FEF08A/>", docXml.contains("""<w:shd w:val="clear" w:color="auto" w:fill="FEF08A"/>"""))
+        // 4) Strict ECMA-376 CT_PPr order for callout box: pBdr -> shd -> spacing -> ind
+        val pBdrIdx = docXml.indexOf("""<w:left w:val="single" w:sz="18" w:space="8" w:color="0F766E"/>""")
+        val shdCalloutIdx = docXml.indexOf("""<w:shd w:val="clear" w:color="auto" w:fill="F0FDFA"/>""")
+        val indIdx = docXml.indexOf("""<w:ind w:left="180"/>""")
+        assertTrue("Expected callout left border before shading before indent", pBdrIdx in 0 until shdCalloutIdx && shdCalloutIdx < indIdx)
+    }
 }

@@ -57,8 +57,12 @@
 
         @font-face { font-family: 'Courier New'; src: url('../fonts/Cousine-Regular.ttf') format('truetype'); font-weight: 400; font-style: normal; }
         @font-face { font-family: 'Courier New'; src: url('../fonts/Cousine-Bold.ttf') format('truetype'); font-weight: 700; font-style: normal; }
+        @font-face { font-family: 'Courier New'; src: url('../fonts/Cousine-Regular.ttf') format('truetype'); font-weight: 400; font-style: italic; }
+        @font-face { font-family: 'Courier New'; src: url('../fonts/Cousine-Bold.ttf') format('truetype'); font-weight: 700; font-style: italic; }
         @font-face { font-family: 'Consolas'; src: url('../fonts/Cousine-Regular.ttf') format('truetype'); font-weight: 400; font-style: normal; }
         @font-face { font-family: 'Consolas'; src: url('../fonts/Cousine-Bold.ttf') format('truetype'); font-weight: 700; font-style: normal; }
+        @font-face { font-family: 'Consolas'; src: url('../fonts/Cousine-Regular.ttf') format('truetype'); font-weight: 400; font-style: italic; }
+        @font-face { font-family: 'Consolas'; src: url('../fonts/Cousine-Bold.ttf') format('truetype'); font-weight: 700; font-style: italic; }
 
         * {
             -webkit-print-color-adjust: exact !important;
@@ -319,6 +323,65 @@
                         activeBuffer = chartRes.buffer;
                         chartMap = chartRes.chartMap || {};
                     }
+                    // Pre-process Word PAGE / NUMPAGES fields in header*.xml & footer*.xml so empty
+                    // uncached <w:fldChar>/<w:instrText> fields become live CSS @page counters!
+                    if (typeof JSZip !== 'undefined') {
+                        try {
+                            const zip = await JSZip.loadAsync(activeBuffer);
+                            let modified = false;
+                            const hfNames = Object.keys(zip.files).filter(n => /^word\/(header|footer)\d*\.xml$/i.test(n));
+                            for (const nm of hfNames) {
+                                let xml = await zip.file(nm).async('string');
+                                const before = xml;
+                                xml = xml.replace(/<w:fldSimple\b[^>]*w:instr=["']\s*(PAGE|NUMPAGES)\s*["'][^>]*>[\s\S]*?<\/w:fldSimple>/gi, function(_, kw) {
+                                    return '<w:r><w:t>{' + kw.toUpperCase() + '}</w:t></w:r>';
+                                });
+                                // Replace single-run and multi-run PAGE/NUMPAGES complex fields safely without regex lookbehind
+                                xml = xml.replace(/<w:r\b[^>]*>(?:(?!<\/w:r>)[\s\S])*?<w:fldChar\b[^>]*w:fldCharType=["']begin["'][^>]*\/>(?:(?!<\/w:r>)[\s\S])*?<w:instrText\b[^>]*>\s*(PAGE|NUMPAGES)\s*<\/w:instrText>(?:(?!<\/w:r>)[\s\S])*?<w:fldChar\b[^>]*w:fldCharType=["']end["'][^>]*\/>(?:(?!<\/w:r>)[\s\S])*?<\/w:r>/gi, function(_, kw) {
+                                    return '<w:r><w:t>{' + kw.toUpperCase() + '}</w:t></w:r>';
+                                });
+                                var rRe = /<w:r\b[^>]*>[\s\S]*?<\/w:r>/gi;
+                                var chunks = [];
+                                var lastEnd = 0;
+                                var rMatch;
+                                var inFld = false;
+                                var fldStart = -1;
+                                var fldKw = '';
+                                while ((rMatch = rRe.exec(xml)) !== null) {
+                                    var runXml = rMatch[0];
+                                    if (!inFld && /w:fldCharType=["']begin["']/i.test(runXml)) {
+                                        inFld = true;
+                                        fldStart = rMatch.index;
+                                        fldKw = '';
+                                    }
+                                    if (inFld) {
+                                        var im = /<w:instrText\b[^>]*>\s*(PAGE|NUMPAGES)\s*<\/w:instrText>/i.exec(runXml);
+                                        if (im) fldKw = im[1].toUpperCase();
+                                        if (/w:fldCharType=["']end["']/i.test(runXml)) {
+                                            if (fldKw) {
+                                                chunks.push(xml.slice(lastEnd, fldStart));
+                                                chunks.push('<w:r><w:t>{' + fldKw + '}</w:t></w:r>');
+                                                lastEnd = rMatch.index + runXml.length;
+                                            }
+                                            inFld = false;
+                                            fldKw = '';
+                                        }
+                                    }
+                                }
+                                if (chunks.length > 0) {
+                                    chunks.push(xml.slice(lastEnd));
+                                    xml = chunks.join('');
+                                }
+                                if (xml !== before) {
+                                    zip.file(nm, xml);
+                                    modified = true;
+                                }
+                            }
+                            if (modified) {
+                                activeBuffer = await zip.generateAsync({ type: 'arraybuffer' });
+                            }
+                        } catch (_e) { /* keep original buffer if zip rewrite unavailable */ }
+                    }
 
                     const container = document.getElementById('docx-root');
                     container.innerHTML = '';
@@ -389,8 +452,34 @@
 
                     let anyHeader = false;
                     let anyFooter = false;
-                    const hdrEdgePt = Math.min(padTopPt * 0.5, 28.0);
-                    const ftrEdgePt = Math.min(padBottomPt * 0.5, 28.0);
+                    let footerMarginBoxCss = '';
+                    const hdrEdgePt = Math.min(padTopPt * 0.48, 26.0);
+                    const ftrEdgePt = Math.min(padBottomPt * 0.48, 26.0);
+
+                    function cssEscapeStr(s) {
+                        return String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+                    }
+
+                    // Extract dynamic PAGE / NUMPAGES footer template into CSS @page margin box
+                    // so multi-page Word docs print true per-page counters ("Halaman 1 dari 2", "Halaman 2 dari 2").
+                    function buildPageCounterMarginBox(ftrEl) {
+                        if (!ftrEl || ftrEl.querySelector('table, img, svg')) return null;
+                        const rawText = (ftrEl.textContent || '').replace(/\s+/g, ' ').trim();
+                        if (!rawText) return null;
+                        const rx = /(\{\s*(?:PAGE|NUMPAGES)\s*\})/i;
+                        if (!rx.test(rawText)) return null;
+                        const parts = rawText.split(/(\{\s*PAGE\s*\}|\{\s*NUMPAGES\s*\})/i).filter(Boolean);
+                        const expr = parts.map(p => {
+                            if (/^\{\s*PAGE\s*\}$/i.test(p)) return 'counter(page)';
+                            if (/^\{\s*NUMPAGES\s*\}$/i.test(p)) return 'counter(pages)';
+                            return '"' + cssEscapeStr(p) + '"';
+                        }).join(' ');
+                        const pEl = ftrEl.querySelector('p');
+                        const align = (pEl && pEl.style && pEl.style.textAlign) ? pEl.style.textAlign.toLowerCase() : 'center';
+                        const slot = align === 'right' ? '@bottom-right' : (align === 'left' ? '@bottom-left' : '@bottom-center');
+                        const fColor = (pEl && getComputedStyle(pEl).color) || '#566573';
+                        return slot + ' { content: ' + expr + '; font-family: "Calibri", "Arial", sans-serif; font-size: 8.5pt; color: ' + fColor + '; vertical-align: top; padding-top: 6pt; }';
+                    }
 
                     // Wrap each section in a repeating <thead>/<tfoot> print frame when headers/footers exist,
                     // and enforce real @page margins so EVERY printed page preserves margins & headers/footers!
@@ -400,7 +489,18 @@
                         const hasHdr = !!(hdr && (hdr.textContent.trim().length > 0 || hdr.querySelector('img, svg, table')));
                         const hasFtr = !!(ftr && (ftr.textContent.trim().length > 0 || ftr.querySelector('img, svg, table')));
                         if (hasHdr) anyHeader = true;
-                        if (hasFtr) anyFooter = true;
+                        let useMarginBoxFtr = false;
+                        if (hasFtr && !footerMarginBoxCss) {
+                            const boxCss = buildPageCounterMarginBox(ftr);
+                            if (boxCss) {
+                                footerMarginBoxCss = boxCss;
+                                useMarginBoxFtr = true;
+                            } else {
+                                anyFooter = true;
+                            }
+                        } else if (hasFtr && !useMarginBoxFtr) {
+                            anyFooter = true;
+                        }
 
                         // Clear inline section dimensions/paddings so @page margin governs every page uniformly
                         sec.style.padding = '0';
@@ -418,7 +518,8 @@
                             ftr.style.minHeight = '0';
                         }
 
-                        if (hasHdr || hasFtr) {
+                        const keepFtrInTable = hasFtr && !useMarginBoxFtr;
+                        if (hasHdr || keepFtrInTable) {
                             const frame = document.createElement('table');
                             frame.className = 'offish-page-frame';
 
@@ -429,7 +530,7 @@
                                 const td = document.createElement('td');
                                 const wrap = document.createElement('div');
                                 wrap.className = 'offish-running-header';
-                                wrap.style.paddingBottom = Math.max(10.0, padTopPt - hdrEdgePt).toFixed(1) + 'pt';
+                                wrap.style.paddingBottom = Math.max(8.0, padTopPt - hdrEdgePt - 14.0).toFixed(1) + 'pt';
                                 wrap.appendChild(hdr);
                                 td.appendChild(wrap);
                                 tr.appendChild(td);
@@ -439,14 +540,14 @@
                                 sec.removeChild(hdr);
                             }
 
-                            if (hasFtr && ftr) {
+                            if (keepFtrInTable && ftr) {
                                 sec.removeChild(ftr);
                                 const tfoot = document.createElement('tfoot');
                                 const tr = document.createElement('tr');
                                 const td = document.createElement('td');
                                 const wrap = document.createElement('div');
                                 wrap.className = 'offish-running-footer';
-                                wrap.style.paddingTop = Math.max(10.0, padBottomPt - ftrEdgePt).toFixed(1) + 'pt';
+                                wrap.style.paddingTop = Math.max(8.0, padBottomPt - ftrEdgePt - 14.0).toFixed(1) + 'pt';
                                 wrap.appendChild(ftr);
                                 td.appendChild(wrap);
                                 tr.appendChild(td);
@@ -473,11 +574,12 @@
                     }
 
                     const pageTopMargin = anyHeader ? hdrEdgePt : padTopPt;
-                    const pageBottomMargin = anyFooter ? ftrEdgePt : padBottomPt;
+                    const pageBottomMargin = footerMarginBoxCss ? padBottomPt : (anyFooter ? ftrEdgePt : padBottomPt);
                     const pageStyle = document.getElementById('dynamic-page-style');
                     pageStyle.textContent = '@page { size: ' + wPt.toFixed(2) + 'pt ' + hPt.toFixed(2) + 'pt; margin: ' +
                         pageTopMargin.toFixed(2) + 'pt ' + padRightPt.toFixed(2) + 'pt ' +
-                        pageBottomMargin.toFixed(2) + 'pt ' + padLeftPt.toFixed(2) + 'pt; }';
+                        pageBottomMargin.toFixed(2) + 'pt ' + padLeftPt.toFixed(2) + 'pt; ' +
+                        footerMarginBoxCss + ' }';
 
                     if (document.fonts && document.fonts.ready) {
                         await document.fonts.ready;

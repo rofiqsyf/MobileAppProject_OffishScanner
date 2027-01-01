@@ -324,6 +324,9 @@ class WordToPdfConverterTest {
         assertTrue("docx_renderer.html must hydrate SVG charts", html.contains("hydrateChartPlaceholders"))
         assertTrue("docx_renderer.html must enforce real @page margins per page (never hardcoded margin: 0 on dynamic style)", html.contains("pageTopMargin.toFixed(2)"))
         assertTrue("docx_renderer.html must use repeating thead/tfoot print frame for headers & footers", html.contains("offish-page-frame"))
+        assertTrue("docx_renderer.html must map uncached Word PAGE/NUMPAGES fldChar fields to CSS @page counters", html.contains("buildPageCounterMarginBox") && html.contains("counter(page)") && html.contains("counter(pages)"))
+        assertTrue("docx_renderer.html must avoid ES2018 regex lookbehind for Chrome 58+ compatibility", !html.contains("(?<!"))
+        assertTrue("docx_renderer.html must declare Consolas italic @font-face", html.contains("font-family: 'Consolas'") && html.contains("font-style: italic"))
 
         // Verify AndroidManifest grants INTERNET & allows cleartext LAN for self-hosted Mode Ultra-Akurat
         val manifestFile = java.io.File(assetsRoot.parentFile, "AndroidManifest.xml")

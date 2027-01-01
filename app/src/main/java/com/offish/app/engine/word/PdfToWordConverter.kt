@@ -31,9 +31,11 @@ internal data class DocxRunSpec(
     val isBold: Boolean = false,
     val isItalic: Boolean = false,
     val isUnderline: Boolean = false,
+    val isStrike: Boolean = false,
     val fontSizePt: Float = 11f,
     val fontName: String = "Calibri",
     val colorHex: String? = null,
+    val shdFillHex: String? = null,
     val vertAlign: String? = null // null | "superscript" | "subscript"
 )
 
@@ -68,6 +70,8 @@ internal sealed class DocxPageBlock {
         val fontSizePt: Float = 11f,
         val fontName: String = "Calibri",
         val hasBottomRule: Boolean = false,
+        val leftBorderColorHex: String? = null,
+        val shadingFillHex: String? = null,
         val runs: List<DocxRunSpec> = emptyList()
     ) : DocxPageBlock()
 
@@ -135,7 +139,8 @@ object PdfToWordConverter {
         pdfFile: File,
         outputDocxFile: File,
         ocrEngine: OcrEngine? = null,
-        onProgress: ((progressPercent: Int) -> Unit)? = null
+        onProgress: ((progressPercent: Int) -> Unit)? = null,
+        useExperimentalNativePdfToWord: Boolean = false
     ): PdfToWordResult {
         if (!pdfFile.exists() || pdfFile.length() <= 0L) {
             throw IllegalArgumentException("Berkas PDF tidak ditemukan atau kosong.")
@@ -156,10 +161,13 @@ object PdfToWordConverter {
             emptyList()
         }
 
-        // Experimental native offline PDF -> DOCX engine (used only when .so is bundled
-        // and the PDF already carries an embedded text layer; scanned PDFs stay on OCR).
+        // Experimental native offline PDF -> DOCX engine: disabled by default after 4-doc audit
+        // revealed hardcoded `landscape: false` and missing highlight/strike/header/footer fidelity.
         val hasEmbeddedText = nativePages.any { it.lines.isNotEmpty() }
-        if (hasEmbeddedText && PdfcraftNative.convertPdfToDocx(pdfFile, outputDocxFile)) {
+        val isLandscapePdf = nativePages.any { it.widthPt > it.heightPt }
+        if (useExperimentalNativePdfToWord && hasEmbeddedText && !isLandscapePdf &&
+            PdfcraftNative.convertPdfToDocx(pdfFile, outputDocxFile)
+        ) {
             onProgress?.invoke(100)
             return PdfToWordResult(
                 outputFile = outputDocxFile,
@@ -366,9 +374,11 @@ object PdfToWordConverter {
                                 isBold = r.isBold,
                                 isItalic = r.isItalic,
                                 isUnderline = r.isUnderline,
+                                isStrike = r.isStrike,
                                 fontSizePt = r.fontSize,
                                 fontName = r.fontName ?: item.fontName ?: "Calibri",
-                                colorHex = r.colorHex
+                                colorHex = r.colorHex,
+                                shdFillHex = r.shdFillHex
                             )
                         }
                     } else {
@@ -378,9 +388,11 @@ object PdfToWordConverter {
                                 isBold = item.isBold,
                                 isItalic = item.isItalic,
                                 isUnderline = item.isUnderline,
+                                isStrike = item.isStrike,
                                 fontSizePt = item.fontSize,
                                 fontName = item.fontName ?: "Calibri",
-                                colorHex = item.colorHex
+                                colorHex = item.colorHex,
+                                shdFillHex = item.shdFillHex
                             )
                         )
                     }
@@ -681,6 +693,8 @@ object PdfToWordConverter {
         var pendingParaItalic = false
         var pendingParaFont = "Calibri"
         var pendingParaSize = bodyFontSize
+        var pendingParaFirstY = 0f
+        var pendingParaLastY = 0f
 
         // Measure actual body left & right edges on this page for accurate justify vs center vs left detection
         val singleBands = bands.filter { it.size == 1 }
@@ -806,9 +820,43 @@ object PdfToWordConverter {
             return if (rightFlushCount >= max(1, (nonFinal.size * 0.6f).roundToInt())) "both" else "left"
         }
 
+        fun detectCalloutDecoration(minX: Float, maxX: Float, minY: Float, maxY: Float): Pair<String?, String?> {
+            // 1) Look for tinted background filled rect enclosing the paragraph
+            val bgRect = filledRects.firstOrNull { r ->
+                r.fillHex != "FFFFFF" &&
+                    (r.right - r.left) >= (maxX - minX) * 0.85f &&
+                    (r.top - r.bottom) in 14f..140f &&
+                    minX >= r.left - 2f && maxX <= r.right + 16f &&
+                    minY >= r.bottom - 10f && maxY <= r.top + 16f
+            }
+            // 2) Look for narrow vertical accent bar just to the left edge of the paragraph
+            val accentBar = filledRects.firstOrNull { r ->
+                val rw = r.right - r.left
+                val rh = r.top - r.bottom
+                r.fillHex != "FFFFFF" && rw in 1.5f..8f && rh >= 14f &&
+                    r.right <= minX + 2f && (minX - r.left) <= 22f &&
+                    minY >= r.bottom - 10f && maxY <= r.top + 16f
+            }
+            val accentStroke = if (accentBar == null) {
+                vertRules.firstOrNull { vr ->
+                    val vx = (vr.x1 + vr.x2) * 0.5f
+                    vr.strokeWidth >= 1.5f && (vr.maxY - vr.minY) >= 14f &&
+                        vx <= minX + 2f && (minX - vx) <= 20f &&
+                        minY >= vr.minY - 8f && maxY <= vr.maxY + 14f
+                }
+            } else null
+            val borderHex = accentBar?.fillHex ?: if (accentStroke != null) "0F766E" else null
+            return borderHex to bgRect?.fillHex
+        }
+
         fun flushPara(withRule: Boolean = false) {
             if (pendingParaText.isNotEmpty()) {
                 val paraAlign = inferParagraphAlignment(pendingParaLineExtents)
+                val pMinX = pendingParaLineExtents.minOfOrNull { it.first } ?: 0f
+                val pMaxX = pendingParaLineExtents.maxOfOrNull { it.second } ?: 0f
+                val pMinY = pendingParaLastY
+                val pMaxY = pendingParaFirstY + pendingParaSize
+                val (calloutBorder, calloutBg) = detectCalloutDecoration(pMinX, pMaxX, pMinY, pMaxY)
                 blocks.add(
                     DocxPageBlock.Paragraph(
                         text = pendingParaText.toString().trim(),
@@ -818,6 +866,8 @@ object PdfToWordConverter {
                         fontSizePt = pendingParaSize,
                         fontName = pendingParaFont,
                         hasBottomRule = withRule,
+                        leftBorderColorHex = calloutBorder,
+                        shadingFillHex = calloutBg,
                         runs = coalesceIdenticalRuns(pendingParaRuns)
                     )
                 )
@@ -826,6 +876,8 @@ object PdfToWordConverter {
                 pendingParaLineExtents.clear()
                 pendingParaBold = false
                 pendingParaItalic = false
+                pendingParaFirstY = 0f
+                pendingParaLastY = 0f
             }
         }
 
@@ -978,6 +1030,8 @@ object PdfToWordConverter {
                 pendingParaText.append(txt)
                 pendingParaRuns.addAll(tok.runs)
                 pendingParaLineExtents.add(tok.left to tok.right)
+                pendingParaFirstY = tok.y
+                pendingParaLastY = tok.y
                 pendingParaBold = tok.isBold
                 pendingParaItalic = tok.isItalic
                 pendingParaFont = tok.fontName
@@ -994,6 +1048,8 @@ object PdfToWordConverter {
                     pendingParaText.append(txt)
                     pendingParaRuns.addAll(tok.runs)
                     pendingParaLineExtents.add(tok.left to tok.right)
+                    pendingParaFirstY = tok.y
+                    pendingParaLastY = tok.y
                     pendingParaBold = tok.isBold
                     pendingParaItalic = tok.isItalic
                     pendingParaFont = tok.fontName
@@ -1001,6 +1057,7 @@ object PdfToWordConverter {
                 } else {
                     pendingParaText.append(' ').append(txt)
                     pendingParaLineExtents.add(tok.left to tok.right)
+                    pendingParaLastY = tok.y
                     if (tok.runs.isNotEmpty()) {
                         val firstRun = tok.runs.first()
                         pendingParaRuns.add(firstRun.copy(text = " ${firstRun.text}"))
@@ -1518,20 +1575,24 @@ object PdfToWordConverter {
                 }
             }
         } else {
-            // Single-page PDF: detect isolated header/footer bands clearly separated from body or page-number lines
+            // Single-page PDF: landscape-aware isolated header/footer band detection
+            val isLandscape = pw > ph
+            val topCutoff = if (isLandscape) ph * 0.85f else ph * 0.88f
+            val botCutoff = if (isLandscape) ph * 0.16f else ph * 0.12f
+            val minSep = if (isLandscape) 18f else 24f
             val sortedLines = refPage.lines.sortedByDescending { it.y }
-            val topCands = sortedLines.filter { it.y >= ph * 0.90f }
-            val belowTop = sortedLines.firstOrNull { it.y < ph * 0.90f }
+            val topCands = sortedLines.filter { it.y >= topCutoff }
+            val belowTop = sortedLines.firstOrNull { it.y < topCutoff }
             if (topCands.isNotEmpty() && belowTop != null &&
-                (topCands.minOf { it.y } - belowTop.y) >= 28f
+                (topCands.minOf { it.y } - belowTop.y) >= minSep
             ) {
                 for (tc in topCands) headerKeys.add(normalizeKey(tc.text))
             }
-            val botCands = sortedLines.filter { it.y <= ph * 0.11f }
-            val aboveBot = sortedLines.lastOrNull { it.y > ph * 0.11f }
+            val botCands = sortedLines.filter { it.y <= botCutoff }
+            val aboveBot = sortedLines.lastOrNull { it.y > botCutoff }
             for (bc in botCands) {
                 val isPageNum = pageNumRx.matches(bc.text.trim())
-                val isIsolated = aboveBot != null && (aboveBot.y - bc.y) >= 28f
+                val isIsolated = aboveBot != null && (aboveBot.y - bc.y) >= minSep
                 if (isPageNum || isIsolated) {
                     footerKeys.add(normalizeKey(bc.text))
                 }
@@ -1678,13 +1739,13 @@ object PdfToWordConverter {
 
             if (hasHeader) {
                 zos.putNextEntry(ZipEntry("word/header1.xml"))
-                zos.write(buildHeaderFooterXml("hdr", headerLines, pageWidthPt).toByteArray(Charsets.UTF_8))
+                zos.write(buildHeaderFooterXml("hdr", headerLines, pageWidthPt, margins).toByteArray(Charsets.UTF_8))
                 zos.closeEntry()
             }
 
             if (hasFooter) {
                 zos.putNextEntry(ZipEntry("word/footer1.xml"))
-                zos.write(buildHeaderFooterXml("ftr", footerLines, pageWidthPt).toByteArray(Charsets.UTF_8))
+                zos.write(buildHeaderFooterXml("ftr", footerLines, pageWidthPt, margins).toByteArray(Charsets.UTF_8))
                 zos.closeEntry()
             }
 
@@ -1732,7 +1793,8 @@ object PdfToWordConverter {
     private fun buildHeaderFooterXml(
         rootTag: String, // "hdr" or "ftr"
         lines: List<ExtractedPdfLine>,
-        pageWidthPt: Float
+        pageWidthPt: Float,
+        margins: DocxPageMargins = DocxPageMargins()
     ): String {
         val sb = StringBuilder()
         sb.append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""").append('\n')
@@ -1750,9 +1812,91 @@ object PdfToWordConverter {
 
         val pageOfRx = Regex("""^(Halaman|Page|Hal\.?)\s+\d+\s+(dari|of|/)\s+\d+$""", RegexOption.IGNORE_CASE)
         val standalonePageNumRx = Regex("""^\d{1,4}$""")
+        val totalPrintableTwips = ((pageWidthPt * 20f) - margins.leftTwips - margins.rightTwips).toInt().coerceAtLeast(4800)
+
+        fun appendCellRuns(target: StringBuilder, item: ExtractedPdfLine) {
+            val txt = item.text.trim()
+            val match = pageOfRx.matchEntire(txt)
+            if (rootTag == "ftr" && match != null) {
+                val labelWord = match.groupValues[1]
+                val sepWord = match.groupValues[2]
+                appendRunXml(target, DocxRunSpec("$labelWord ", fontSizePt = item.fontSize.coerceIn(8f, 11f), colorHex = item.colorHex ?: "64748B"))
+                target.append("""<w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple>""")
+                appendRunXml(target, DocxRunSpec(" $sepWord ", fontSizePt = item.fontSize.coerceIn(8f, 11f), colorHex = item.colorHex ?: "64748B"))
+                target.append("""<w:fldSimple w:instr=" NUMPAGES "><w:r><w:t>1</w:t></w:r></w:fldSimple>""")
+            } else if (rootTag == "ftr" && standalonePageNumRx.matches(txt)) {
+                target.append("""<w:fldSimple w:instr=" PAGE "><w:r><w:rPr><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>""").append(escapeXml(txt)).append("""</w:t></w:r></w:fldSimple>""")
+            } else if (item.runs.isNotEmpty()) {
+                for (r in item.runs) {
+                    appendRunXml(
+                        target,
+                        DocxRunSpec(
+                            text = r.text,
+                            isBold = r.isBold,
+                            isItalic = r.isItalic,
+                            isUnderline = r.isUnderline,
+                            isStrike = r.isStrike,
+                            fontSizePt = r.fontSize.coerceIn(7.5f, 14f),
+                            fontName = r.fontName ?: item.fontName ?: "Calibri",
+                            colorHex = r.colorHex,
+                            shdFillHex = r.shdFillHex
+                        )
+                    )
+                }
+            } else {
+                appendRunXml(
+                    target,
+                    DocxRunSpec(
+                        text = item.text,
+                        isBold = item.isBold,
+                        isItalic = item.isItalic,
+                        isUnderline = item.isUnderline,
+                        isStrike = item.isStrike,
+                        fontSizePt = item.fontSize.coerceIn(7.5f, 14f),
+                        fontName = item.fontName ?: "Calibri",
+                        colorHex = item.colorHex,
+                        shdFillHex = item.shdFillHex
+                    )
+                )
+            }
+        }
+
         for ((rowIdx, row) in groupedRows.withIndex()) {
             val sortedRow = row.sortedBy { it.x }
-            val joinedText = sortedRow.joinToString("   ") { it.text.trim() }.trim()
+            val isLastHdrRow = rootTag == "hdr" && rowIdx == groupedRows.lastIndex
+            val isFirstFtrRow = rootTag == "ftr" && rowIdx == 0
+            val hasWideSplit = sortedRow.size >= 2 && (sortedRow.last().x - sortedRow.first().endX) >= pageWidthPt * 0.14f
+
+            if (hasWideSplit) {
+                // Split into left-aligned & right-aligned cells using a borderless 2-column table
+                // so headers/footers like "TITLE (left)   Page 1 of 2 (right)" stay flush at both edges!
+                val midX = pageWidthPt * 0.5f
+                val leftItems = sortedRow.filter { (it.x + it.endX) * 0.5f < midX }.ifEmpty { listOf(sortedRow.first()) }
+                val rightItems = sortedRow.filter { it !in leftItems }.ifEmpty { listOf(sortedRow.last()) }
+                val leftTwip = (totalPrintableTwips * 0.65).toInt()
+                val rightTwip = totalPrintableTwips - leftTwip
+                val topBorder = if (isFirstFtrRow) """<w:top w:val="single" w:sz="4" w:color="CBD5E1"/>""" else """<w:top w:val="none"/>"""
+                val botBorder = if (isLastHdrRow) """<w:bottom w:val="single" w:sz="4" w:color="CBD5E1"/>""" else """<w:bottom w:val="none"/>"""
+                sb.append("  <w:tbl><w:tblPr><w:tblW w:w=\"").append(totalPrintableTwips).append("\" w:type=\"dxa\"/>")
+                sb.append("<w:tblBorders>").append(topBorder).append("""<w:left w:val="none"/>""").append(botBorder).append("""<w:right w:val="none"/><w:insideH w:val="none"/><w:insideV w:val="none"/></w:tblBorders></w:tblPr>""")
+                sb.append("<w:tblGrid><w:gridCol w:w=\"").append(leftTwip).append("\"/><w:gridCol w:w=\"").append(rightTwip).append("\"/></w:tblGrid><w:tr>")
+                // Left cell
+                sb.append("<w:tc><w:tcPr><w:tcW w:w=\"").append(leftTwip).append("\" w:type=\"dxa\"/></w:tcPr><w:p><w:pPr><w:spacing w:after=\"20\"/></w:pPr>")
+                for ((li, item) in leftItems.withIndex()) {
+                    if (li > 0) appendRunXml(sb, DocxRunSpec("   ", fontSizePt = item.fontSize.coerceIn(7.5f, 12f)))
+                    appendCellRuns(sb, item)
+                }
+                sb.append("</w:p></w:tc>")
+                // Right cell
+                sb.append("<w:tc><w:tcPr><w:tcW w:w=\"").append(rightTwip).append("\" w:type=\"dxa\"/></w:tcPr><w:p><w:pPr><w:spacing w:after=\"20\"/><w:jc w:val=\"right\"/></w:pPr>")
+                for ((ri, item) in rightItems.withIndex()) {
+                    if (ri > 0) appendRunXml(sb, DocxRunSpec("   ", fontSizePt = item.fontSize.coerceIn(7.5f, 12f)))
+                    appendCellRuns(sb, item)
+                }
+                sb.append("</w:p></w:tc></w:tr></w:tbl>\n")
+                continue
+            }
+
             val rowLeft = sortedRow.first().x
             val rowRight = sortedRow.last().endX
             val leftInset = rowLeft
@@ -1762,8 +1906,6 @@ object PdfToWordConverter {
                 rowLeft > pageWidthPt * 0.60f -> "right"
                 else -> "left"
             }
-            val isLastHdrRow = rootTag == "hdr" && rowIdx == groupedRows.lastIndex
-            val isFirstFtrRow = rootTag == "ftr" && rowIdx == 0
             sb.append("  <w:p><w:pPr>")
             if (isLastHdrRow) {
                 sb.append("""<w:pBdr><w:bottom w:val="single" w:sz="4" w:space="4" w:color="CBD5E1"/></w:pBdr><w:spacing w:after="80"/>""")
@@ -1776,50 +1918,9 @@ object PdfToWordConverter {
                 sb.append("""<w:jc w:val="$align"/>""")
             }
             sb.append("</w:pPr>")
-
-            val match = pageOfRx.matchEntire(joinedText)
-            if (rootTag == "ftr" && match != null) {
-                val labelWord = match.groupValues[1]
-                val sepWord = match.groupValues[2]
-                appendRunXml(sb, DocxRunSpec("$labelWord ", fontSizePt = sortedRow.first().fontSize.coerceIn(8f, 11f), colorHex = "64748B"))
-                sb.append("""<w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple>""")
-                appendRunXml(sb, DocxRunSpec(" $sepWord ", fontSizePt = sortedRow.first().fontSize.coerceIn(8f, 11f), colorHex = "64748B"))
-                sb.append("""<w:fldSimple w:instr=" NUMPAGES "><w:r><w:t>1</w:t></w:r></w:fldSimple>""")
-            } else if (rootTag == "ftr" && standalonePageNumRx.matches(joinedText)) {
-                sb.append("""<w:fldSimple w:instr=" PAGE "><w:r><w:rPr><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>""").append(escapeXml(joinedText)).append("""</w:t></w:r></w:fldSimple>""")
-            } else {
-                for ((idx, item) in sortedRow.withIndex()) {
-                    val prefix = if (idx > 0) "   " else ""
-                    if (item.runs.isNotEmpty()) {
-                        for ((ri, r) in item.runs.withIndex()) {
-                            appendRunXml(
-                                sb,
-                                DocxRunSpec(
-                                    text = if (ri == 0) prefix + r.text else r.text,
-                                    isBold = r.isBold,
-                                    isItalic = r.isItalic,
-                                    isUnderline = r.isUnderline,
-                                    fontSizePt = r.fontSize.coerceIn(7.5f, 14f),
-                                    fontName = r.fontName ?: item.fontName ?: "Calibri",
-                                    colorHex = r.colorHex
-                                )
-                            )
-                        }
-                    } else {
-                        appendRunXml(
-                            sb,
-                            DocxRunSpec(
-                                text = prefix + item.text,
-                                isBold = item.isBold,
-                                isItalic = item.isItalic,
-                                isUnderline = item.isUnderline,
-                                fontSizePt = item.fontSize.coerceIn(7.5f, 14f),
-                                fontName = item.fontName ?: "Calibri",
-                                colorHex = item.colorHex
-                            )
-                        )
-                    }
-                }
+            for ((idx, item) in sortedRow.withIndex()) {
+                if (idx > 0) appendRunXml(sb, DocxRunSpec("   ", fontSizePt = item.fontSize.coerceIn(7.5f, 12f)))
+                appendCellRuns(sb, item)
             }
             sb.append("</w:p>\n")
         }
@@ -1862,16 +1963,20 @@ object PdfToWordConverter {
     private fun appendRunXml(sb: StringBuilder, run: DocxRunSpec) {
         val szHalfPt = (run.fontSizePt * 2f).roundToInt().coerceIn(12, 96)
         val fontEsc = escapeXml(run.fontName)
-        // Strict ECMA-376 EG_RPrBase sequence: rFonts -> b/bCs -> i/iCs -> color -> sz/szCs -> u -> vertAlign
+        // Strict ECMA-376 EG_RPrBase sequence: rFonts -> b/bCs -> i/iCs -> strike -> color -> sz/szCs -> u -> shd -> vertAlign
         sb.append("<w:r><w:rPr>")
         sb.append("<w:rFonts w:ascii=\"").append(fontEsc).append("\" w:hAnsi=\"").append(fontEsc).append("\"/>")
         if (run.isBold) sb.append("<w:b/><w:bCs/>")
         if (run.isItalic) sb.append("<w:i/><w:iCs/>")
+        if (run.isStrike) sb.append("<w:strike/>")
         if (!run.colorHex.isNullOrBlank()) {
             sb.append("<w:color w:val=\"").append(escapeXml(run.colorHex)).append("\"/>")
         }
         sb.append("<w:sz w:val=\"").append(szHalfPt).append("\"/><w:szCs w:val=\"").append(szHalfPt).append("\"/>")
         if (run.isUnderline) sb.append("<w:u w:val=\"single\"/>")
+        if (!run.shdFillHex.isNullOrBlank()) {
+            sb.append("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"").append(escapeXml(run.shdFillHex)).append("\"/>")
+        }
         if (run.vertAlign == "superscript" || run.vertAlign == "subscript") {
             sb.append("<w:vertAlign w:val=\"").append(run.vertAlign).append("\"/>")
         }
@@ -1925,7 +2030,7 @@ object PdfToWordConverter {
     ): String {
         val pgWTwips = (pageWidthPt * 20f).toInt().coerceIn(7200, 24000)
         val pgHTwips = (pageHeightPt * 20f).toInt().coerceIn(9600, 32000)
-        val printablePt = (pageWidthPt - 108f).coerceAtLeast(240f)
+        val printablePt = (pageWidthPt - (margins.leftTwips + margins.rightTwips) / 20f).coerceAtLeast(240f)
 
         val sb = StringBuilder()
         sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n")
@@ -1987,13 +2092,28 @@ object PdfToWordConverter {
                     }
 
                     is DocxPageBlock.Paragraph -> {
-                        // Strict ECMA-376 CT_PPr: pBdr -> spacing -> jc
+                        // Strict ECMA-376 CT_PPr: pBdr -> shd -> spacing -> ind -> jc
                         sb.append("    <w:p>\n")
                         sb.append("      <w:pPr>")
-                        if (blk.hasBottomRule) {
-                            sb.append("<w:pBdr><w:bottom w:val=\"single\" w:sz=\"8\" w:space=\"4\" w:color=\"334155\"/></w:pBdr>")
+                        if (blk.hasBottomRule || !blk.leftBorderColorHex.isNullOrBlank()) {
+                            sb.append("<w:pBdr>")
+                            if (!blk.leftBorderColorHex.isNullOrBlank()) {
+                                sb.append("<w:left w:val=\"single\" w:sz=\"18\" w:space=\"8\" w:color=\"")
+                                    .append(escapeXml(blk.leftBorderColorHex)).append("\"/>")
+                            }
+                            if (blk.hasBottomRule) {
+                                sb.append("<w:bottom w:val=\"single\" w:sz=\"8\" w:space=\"4\" w:color=\"334155\"/>")
+                            }
+                            sb.append("</w:pBdr>")
+                        }
+                        if (!blk.shadingFillHex.isNullOrBlank()) {
+                            sb.append("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"")
+                                .append(escapeXml(blk.shadingFillHex)).append("\"/>")
                         }
                         sb.append("<w:spacing w:after=\"60\"/>")
+                        if (!blk.leftBorderColorHex.isNullOrBlank()) {
+                            sb.append("<w:ind w:left=\"180\"/>")
+                        }
                         if (blk.alignment != "left") {
                             sb.append("<w:jc w:val=\"").append(blk.alignment).append("\"/>")
                         }
@@ -2156,7 +2276,8 @@ object PdfToWordConverter {
         if (hasFooter) {
             sb.append("      <w:footerReference w:type=\"default\" r:id=\"rIdFooter1\"/>\n")
         }
-        sb.append("      <w:pgSz w:w=\"").append(pgWTwips).append("\" w:h=\"").append(pgHTwips).append("\"/>\n")
+        val orientAttr = if (pgWTwips > pgHTwips) """ w:orient="landscape"""" else ""
+        sb.append("      <w:pgSz w:w=\"").append(pgWTwips).append("\" w:h=\"").append(pgHTwips).append("\"").append(orientAttr).append("/>\n")
         sb.append("      <w:pgMar w:top=\"").append(margins.topTwips)
             .append("\" w:right=\"").append(margins.rightTwips)
             .append("\" w:bottom=\"").append(margins.bottomTwips)
@@ -2230,9 +2351,11 @@ object PdfToWordConverter {
                 prev.isBold == run.isBold &&
                 prev.isItalic == run.isItalic &&
                 prev.isUnderline == run.isUnderline &&
+                prev.isStrike == run.isStrike &&
                 abs(prev.fontSizePt - run.fontSizePt) <= 0.25f &&
                 prev.fontName == run.fontName &&
                 prev.colorHex == run.colorHex &&
+                prev.shdFillHex == run.shdFillHex &&
                 prev.vertAlign == run.vertAlign
             ) {
                 result[result.lastIndex] = prev.copy(text = prev.text + run.text)
