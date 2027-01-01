@@ -39,6 +39,21 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a")
+            isUniversalApk = false
+        }
+    }
+
+    bundle {
+        abi {
+            enableSplit = true
+        }
+    }
+
     lint {
         abortOnError = false
     }
