@@ -61,6 +61,18 @@ object WordToPdfConverter {
         if (context != null) {
             DocxFontResolver.init(context)
         }
+        // Native layout engine (when its library is bundled): exact pagination, margins, headers/footers
+        if (isZip) {
+            val nativePages = WordcraftNative.convertDocxToPdf(docxFile, outputPdfFile)
+            if (nativePages != null) {
+                return WordToPdfResult(
+                    outputFile = outputPdfFile,
+                    pageCount = nativePages,
+                    warnings = emptyList()
+                )
+            }
+        }
+
         // Primary high-fidelity path: Offline Chromium WebView + docx-preview + metric fonts
         if (context != null && isZip) {
             val webResult = WebViewDocxToPdfEngine.convertBlocking(

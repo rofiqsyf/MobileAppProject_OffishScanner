@@ -1,0 +1,19 @@
+[package]
+name = "offish-wordcraft-jni"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "JNI bridge exposing the WordCraft DOCX -> PDF converter to the Offish Android app"
+
+# This crate is NOT built standalone: the CI workflow copies it into the pinned
+# storytold/wordcraft checkout (apps/offish-wordcraft-jni) so it resolves the
+# `wordcraft-cli` path dependency and reuses WordCraft's own Cargo.lock.
+
+[lib]
+name = "offish_wordcraft_jni"
+crate-type = ["cdylib"]
+
+[dependencies]
+wordcraft-cli = { path = "../wordcraft-cli" }
+jni = "0.21"

@@ -25,6 +25,7 @@ local.properties
 *.keystore
 
 # Native / NDK
+native/**/target/
 .externalNativeBuild/
 .cxx/
 captures/
